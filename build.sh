@@ -50,7 +50,7 @@ Section: utils
 Priority: optional
 Architecture: $revoice_arch
 Maintainer: Revoice Project
-Depends: python3 (>= 3.10), python3-gi, python3-gi-cairo, python3-dbus, python3-websockets (>= 10.4), gir1.2-gtk-3.0, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, pipewire-bin | pulseaudio-utils | alsa-utils
+Depends: python3 (>= 3.10), python3-gi, python3-gi-cairo, python3-dbus, python3-websockets (>= 10.4), gir1.2-gtk-3.0, librsvg2-common, gir1.2-webkit2-4.1 | gir1.2-webkit2-4.0, pipewire-bin | pulseaudio-utils | alsa-utils
 Recommends: pulseaudio-utils, libxi6, libxtst6, xclip | xsel, wl-clipboard, gir1.2-gtklayershell-0.1, libwayland-client0, python3-evdev, gir1.2-ayatanaappindicator3-0.1, libsecret-tools, wtype
 Description: Global voice typing for Linux
  Revoice provides configurable desktop shortcuts, a floating dictation pill,
