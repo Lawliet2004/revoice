@@ -1,10 +1,27 @@
-/* Listening pill. Sizes match pill_window() in visuals.py, minus the 4px margin. */
+/* Listening pill — Wispr Flow matte black capsule, no left dot, centered crisp waveform.
+   Sizes match pill_window() in visuals.py, minus the 4px margin on each side. */
+body.overlay {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100vw;
+  height: 100vh;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
 .overlay .hud {
   --hud-w: 100px;
   --hud-h: 32px;
-  --pill-accent: #79501b;
-  --pill-ink: #29231e;
-  --pill-sheet: #fffdf2;
+  --pill-accent: #1d1d1f;
+  --pill-ink: #1d1d1f;
+  --pill-sheet: #ffffff;
+  box-sizing: border-box;
+  border-radius: 999px;
+  overflow: hidden;
+  margin: 0;
 }
 
 .overlay .hud[data-size="regular"] {
@@ -20,6 +37,15 @@
 .overlay .hud[data-style="waveform"] {
   width: var(--hud-w);
   height: var(--hud-h);
+  padding: 0 7px 0 12px;
+}
+
+.overlay .hud[data-style="waveform"][data-size="regular"] {
+  padding: 0 10px 0 16px;
+}
+
+.overlay .hud[data-style="waveform"][data-size="large"] {
+  padding: 0 14px 0 20px;
 }
 
 .overlay .hud[data-live="true"] {
@@ -27,76 +53,172 @@
   --hud-h: 188px;
   width: var(--hud-w);
   height: var(--hud-h);
-  border-radius: 22px;
+  border-radius: 18px;
   align-items: stretch;
   justify-content: flex-start;
-  padding: 12px 18px 12px;
+  padding: 12px 18px 14px;
 }
 
-.overlay .hud.hud-dark[data-paper="false"] {
-  background: rgb(31 27 23 / 0.96);
-  color: #f2ece2;
-  border-color: rgb(255 255 255 / 0.14);
+/* Wispr Flow inspired surfaces — crisp, quiet, monochrome */
+.overlay .hud.hud-dark[data-paper="false"],
+.overlay .hud[data-surface="charcoal"] {
+  background: #0a0a0c;
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 4px 12px rgba(0, 0, 0, 0.36);
 }
 
-.overlay .hud[data-paper="true"] {
+.overlay .hud[data-surface="obsidian"] {
+  background: #000000;
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 4px 14px rgba(0, 0, 0, 0.44);
+}
+
+.overlay .hud[data-surface="tinted"] {
+  background: color-mix(in srgb, var(--pill-accent) 14%, #0a0a0c);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 4px 12px rgba(0, 0, 0, 0.36);
+}
+
+.overlay .hud[data-paper="true"],
+.overlay .hud[data-surface="paper"] {
   background: var(--pill-sheet);
   color: var(--pill-ink);
-  border-color: color-mix(in srgb, var(--pill-ink) 18%, transparent);
-  box-shadow: none;
+  border: 1px solid color-mix(in srgb, var(--pill-ink) 14%, transparent);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.8),
+    0 3px 10px rgba(0, 0, 0, 0.12);
 }
 
+.overlay .hud[data-surface="frosted"] {
+  background: color-mix(in srgb, var(--pill-sheet) 84%, transparent);
+  color: var(--pill-ink);
+  border: 1px solid color-mix(in srgb, var(--pill-ink) 16%, rgba(255, 255, 255, 0.4));
+  backdrop-filter: blur(18px) saturate(140%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.6),
+    0 4px 14px rgba(0, 0, 0, 0.14);
+}
+
+/* Header bar */
 .pill-top {
   display: flex;
   align-items: center;
-  justify-content: center;
-  min-height: 24px;
-  margin-right: 28px;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  height: 100%;
 }
 
 .overlay .hud[data-live="true"] .pill-top {
+  height: auto;
+  min-height: 28px;
+  padding-bottom: 10px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid color-mix(in srgb, currentColor 11%, transparent);
   justify-content: flex-start;
-  min-height: 32px;
-  margin-right: 44px;
-  margin-bottom: 6px;
+  gap: 10px;
 }
 
-.overlay .hud[data-live="true"] .hud-control {
-  top: 10px;
-  right: 12px;
-  width: 32px;
-  height: 32px;
+.pill-phase-label {
+  display: none;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  opacity: 0.72;
 }
 
+.overlay .hud[data-live="true"] .pill-phase-label {
+  display: inline-block;
+}
+
+/* Waveform container — crisp monochrome, centered */
 .pill-motion {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 72px;
-  height: 24px;
-  color: #f3ece3;
-  color: color-mix(in srgb, var(--pill-accent) 32%, #f3ece3);
+  flex: 1;
+  min-width: 0;
+  height: 22px;
+  color: currentColor;
+  transition: opacity 160ms ease;
+}
+
+.overlay .hud[data-phase="transcribe"] .pill-motion {
+  opacity: 0.85;
 }
 
 .overlay .hud[data-size="regular"] .pill-motion {
-  width: 112px;
   height: 28px;
 }
 
 .overlay .hud[data-size="large"] .pill-motion {
-  width: 156px;
   height: 36px;
 }
 
 .overlay .hud[data-live="true"] .pill-motion {
-  width: 168px;
-  height: 28px;
+  flex: 0 0 124px;
+  height: 22px;
+  margin-left: auto;
 }
 
-.overlay .hud[data-paper="true"] .pill-motion {
-  color: var(--pill-accent);
+/* Cancel button — minimal, quiet on right */
+.overlay .hud .hud-control {
+  position: static;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: transparent;
+  color: currentColor;
+  opacity: 0.46;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: opacity 140ms ease, background 140ms ease;
 }
 
+.overlay .hud[data-size="regular"] .hud-control {
+  width: 22px;
+  height: 22px;
+}
+
+.overlay .hud[data-size="large"] .hud-control,
+.overlay .hud[data-live="true"] .hud-control {
+  width: 26px;
+  height: 26px;
+}
+
+.overlay .hud .hud-control svg {
+  width: 10px;
+  height: 10px;
+}
+
+.overlay .hud[data-size="regular"] .hud-control svg {
+  width: 11px;
+  height: 11px;
+}
+
+.overlay .hud[data-size="large"] .hud-control svg,
+.overlay .hud[data-live="true"] .hud-control svg {
+  width: 13px;
+  height: 13px;
+}
+
+.overlay .hud .hud-control:hover {
+  opacity: 0.95;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
+
+/* Waveform variants */
 .motion { display: none; }
 .hud[data-waveform="bars"] .motion-bars,
 .hud[data-waveform="dots"] .motion-dots {
@@ -104,16 +226,25 @@
   align-items: center;
   justify-content: center;
   height: 100%;
+  width: 100%;
 }
-.hud[data-waveform="bars"] .motion-bars { gap: 3px; }
-.hud[data-waveform="dots"] .motion-dots { gap: 2px; }
+.hud[data-waveform="bars"] .motion-bars { gap: 2.5px; }
+.overlay .hud[data-size="regular"] .motion-bars { gap: 3.5px; }
+.overlay .hud[data-size="large"] .motion-bars { gap: 4.5px; }
+.hud[data-waveform="dots"] .motion-dots { gap: 3px; }
+.overlay .hud[data-size="regular"] .motion-dots { gap: 4px; }
+.overlay .hud[data-size="large"] .motion-dots { gap: 6px; }
+
 .hud[data-waveform="ribbon"] .motion-ribbon,
 .hud[data-waveform="ink"] .motion-ink {
   display: block;
   width: 100%;
   height: 100%;
 }
-.motion-ribbon path { vector-effect: non-scaling-stroke; }
+.motion-ribbon path,
+.motion-ink path {
+  vector-effect: non-scaling-stroke;
+}
 
 .motion-bars i,
 .motion-dots i {
@@ -122,25 +253,34 @@
   border-radius: 999px;
 }
 
-.motion-bars i { width: 3px; }
-.motion-dots i { width: 4px; height: 4px; }
-.overlay .hud[data-size="large"] .motion-dots i,
-.overlay .hud[data-live="true"] .motion-dots i { width: 5px; height: 5px; }
+.motion-bars i {
+  width: 2.2px;
+  min-height: 3px;
+  will-change: height, opacity;
+}
+.overlay .hud[data-size="regular"] .motion-bars i { width: 2.8px; }
+.overlay .hud[data-size="large"] .motion-bars i { width: 3.5px; }
 
+.motion-dots i { width: 3.2px; height: 3.2px; }
+.overlay .hud[data-size="regular"] .motion-dots i { width: 4.2px; height: 4.2px; }
+.overlay .hud[data-size="large"] .motion-dots i,
+.overlay .hud[data-live="true"] .motion-dots i { width: 4.8px; height: 4.8px; }
+
+/* Live transcript text */
 .pill-text {
   margin: 0;
-  max-height: calc(22px * 1.35 * 4);
+  max-height: calc(20px * 1.42 * 4);
   overflow: hidden;
-  font-family: "Iowan Old Style", "Sitka Text", Charter, "Bitstream Charter", Cambria, Georgia, serif;
-  font-size: 22px;
-  line-height: 1.35;
-  letter-spacing: -0.01em;
+  font-family: -apple-system, "SF Pro Text", "Inter", "Segoe UI Variable Text", system-ui, sans-serif;
+  font-size: 19px;
+  font-weight: 400;
+  line-height: 1.42;
+  letter-spacing: -0.012em;
   overflow-wrap: break-word;
 }
 
 .pill-text.is-placeholder {
-  font-style: italic;
-  opacity: 0.62;
+  opacity: 0.48;
 }
 
 html.reduce-motion .pill-motion,

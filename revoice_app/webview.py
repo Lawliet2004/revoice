@@ -1,12 +1,18 @@
 """Host Reflow's local UI fragments in non-networked GTK web views."""
 
-import base64
 import json
 from pathlib import Path
 
 import gi
 
-gi.require_version("WebKit2", "4.1")
+for _webkit_version in ("4.1", "4.0"):
+    try:
+        gi.require_version("WebKit2", _webkit_version)
+        break
+    except ValueError:
+        continue
+else:
+    raise SystemExit("Revoice needs WebKitGTK. Install gir1.2-webkit2-4.1 or gir1.2-webkit2-4.0.")
 from gi.repository import Gdk, WebKit2
 
 ASSETS = Path(__file__).with_name("web")
@@ -37,12 +43,6 @@ class LocalView(WebKit2.WebView):
         self.connect("decide-policy", self.on_policy)
         styles = "\n".join((ASSETS / name).read_text() for name in ("reflow.css", "adapter.css", "pill.css"))
         content = (ASSETS / f"{page}.html").read_text()
-        if page == "home":
-            illustration = base64.b64encode((ASSETS / "manuscript-art.webp").read_bytes()).decode("ascii")
-            content = content.replace(
-                "<!-- manuscript-illustration -->",
-                f'<img class="manuscript-art" src="data:image/webp;base64,{illustration}" alt="">',
-            )
         boot = f"<script>window.__look = {json.dumps(appearance)};</script>" if appearance else ""
         self.load_html(
             "<!doctype html><html lang='en'><meta charset='utf-8'>"
@@ -81,5 +81,9 @@ class LocalView(WebKit2.WebView):
 
     def render(self, state):
         if self.loaded:
-            self.evaluate_javascript(f"window.renderState({json.dumps(state)})", -1)
+            script = f"window.renderState({json.dumps(state)})"
+            if hasattr(self, "evaluate_javascript"):
+                self.evaluate_javascript(script, -1)
+            else:
+                self.run_javascript(script, None, None, None)
         self.state = state

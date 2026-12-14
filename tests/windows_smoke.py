@@ -103,8 +103,14 @@ def test_dashboard(native_rate=16000, native_shortcut=False):
                     assert app.shortcut.get() == f"{WindowsDesktop.HOTKEY} starts and stops recording.", app.shortcut.get()
                     app.copy()
                     assert root.clipboard_get() == "Revoice test ✓ नमस्ते"
+                app.display("A test, um, draft.")
+                app.clean_button.invoke()
+                assert app.transcript.get("1.0", "end-1c") == "A test, draft."
+                app.transcript.edit_undo()
+                assert app.transcript.get("1.0", "end-1c") == "A test, um, draft."
                 app.record_button.invoke()
                 app.cancel_button.invoke()
+                assert app.transcript.get("1.0", "end-1c") == "A test, um, draft."
                 assert app.state == "idle" and "cancelled" in app.status.get()
             finally:
                 app.close()

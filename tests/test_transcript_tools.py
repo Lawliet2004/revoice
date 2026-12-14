@@ -1,0 +1,139 @@
+"""Personal dictionary, optional cleanup and the GTK/WebKit editor bridge."""
+
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from revoice_app import speech
+from revoice_app.config import Store
+
+
+class TranscriptToolsTests(unittest.TestCase):
+    def test_dictionary_prefers_long_phrases_without_chaining_or_matching_substrings(self):
+        terms = {"re": "RE", "re voice": "Revoice", "revoice": "other", "C++": "C plus plus"}
+        result = speech.apply_dictionary("Re Voice, are we using C++? Re: Revoice.", terms)
+        self.assertEqual(result, "Revoice, are we using C plus plus? RE: other.")
+
+    def test_unicode_and_literal_replacements(self):
+        self.assertEqual(speech.apply_dictionary("Éva and a.b", {"éva": "Eva", "a.b": r"\1"}), r"Eva and \1")
+        self.assertEqual(speech.apply_dictionary("Keep  it.", {}), "Keep  it.")
+
+    def test_rules_loaded_from_disk_ignore_malformed_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = Path(tmp) / "prefs", Path(tmp) / "history"
+            Store(*paths).set("dictionary", {" re voice ": "Revoice", "x": 3, "": "bad", "empty": " "})
+            self.assertEqual(Store(*paths).settings["dictionary"], {"re voice": "Revoice"})
+
+    def test_all_provider_results_receive_the_same_corrections(self):
+        for provider, function in (("codex", "codex_dictate"), ("claude", "claude_dictate"),
+                                   ("openai", "api_segments")):
+            with self.subTest(provider=provider), patch.object(speech, function, return_value="re voice") as service:
+                emit = Mock()
+                recording = speech.Recording({"provider": provider, "language": "", "dictionary": {"re voice": "Revoice"}},
+                                             "test", emit)
+                recording.transcribe()
+                emit.assert_called_once_with("result", "Revoice", 0)
+                self.assertNotIn("Revoice", str(service.call_args))
+
+    def test_cleanup_keeps_paragraphs_and_words_containing_fillers(self):
+        self.assertEqual(speech.clean_transcript("Um, we  need uh, time .\n\n Keep the album!"),
+                         "we need time.\n\nKeep the album!")
+        self.assertEqual(speech.clean_transcript("um"), "um")
+
+
+@unittest.skipUnless(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"), "Requires a display")
+class EditorTests(unittest.TestCase):
+    def setUp(self):
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import Gio, GLib, Gtk
+        from revoice_app.ui import Window
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.context = GLib.MainContext.default()
+        class EditorApp(Gtk.Application):
+            # Test windows need GTK startup, but no desktop bus integration.
+            def do_dbus_register(self, connection, path):
+                return True
+
+            def do_dbus_unregister(self, connection, path):
+                pass
+
+        app = self.app = EditorApp(application_id="org.revoice." + self._testMethodName, flags=Gio.ApplicationFlags.NON_UNIQUE)
+        app.register()
+        root = Path(folder.name)
+        app.store = Store(root / "settings", root / "history")
+        app.ready = app.shortcut_can_hold = True
+        app.state = "idle"
+        app.shortcut_label = "Ctrl+Super"
+        app.shortcut_error = app.last_text = app.live_text = app.key = ""
+        app.copy = Mock(return_value=True)
+        app.toggle = Mock()
+        with patch("revoice_app.ui.sources", return_value=[("test", "Test microphone")]), \
+                patch.object(Window, "login_file", return_value=None), \
+                patch.object(Window, "provider_ready", return_value=False):
+            self.win = Window(app)
+        self.addCleanup(self.win.destroy)
+        self.wait(lambda: self.win.home.loaded)
+
+    def wait(self, condition):
+        deadline = time.monotonic() + 5
+        while not condition():
+            self.context.iteration(False)
+            if time.monotonic() > deadline:
+                self.fail("No response from the editor")
+            time.sleep(.002)
+
+    def js(self, script):
+        result = []
+        def done(view, task):
+            result.append(view.evaluate_javascript_finish(task).to_string())
+        self.win.home.evaluate_javascript(script, -1, None, None, None, done)
+        self.wait(lambda: result)
+        return result[0]
+
+    def test_recording_cancel_and_editor_actions(self):
+        self.js("transcript.value='A test, um, draft.'; transcript.dispatchEvent(new Event('input')); $('#record').click()")
+        self.wait(lambda: self.app.toggle.called)
+        self.app.toggle.assert_called_once_with(dashboard=True)
+        self.app.state = "recording"
+        self.app.live_text = "New speech"
+        self.win.refresh_home()
+        self.assertEqual(self.js("transcript.value"), "New speech")
+        self.assertEqual(self.js("$('#stop').getBoundingClientRect().width > 0"), "true")
+        self.app.state = "idle"
+        self.win.refresh_home()
+        self.assertEqual(self.js("transcript.value"), "A test, um, draft.")
+        self.js("$('#clean').click()")
+        self.wait(lambda: self.js("transcript.value") == "A test, draft.")
+        self.js("$('#copy').click()")
+        self.wait(lambda: self.app.copy.called)
+        self.app.copy.assert_called_once_with("A test, draft.")
+        self.assertEqual(self.js("$('#undo').click(); transcript.value"), "A test, um, draft.")
+        self.js("$('#clear').click()")
+        self.wait(lambda: self.win.draft_cleared)
+        self.win.refresh_home()
+        self.assertEqual(self.js("$('#undo').click(); transcript.value"), "A test, um, draft.")
+        self.win.edit_transcript("From library")
+        self.assertEqual(self.js("transcript.value"), "From library")
+
+    def test_input_selection_and_dictionary_edits(self):
+        for field, value in (("device", "test"), ("language", "fr")):
+            self.js(f"$('#{field}').click(); $('#{field}-menu [data-value={value}]').click()")
+            self.wait(lambda: self.app.store.settings[field] == value)
+        self.assertEqual(self.js("$('#input-name').textContent"), "Test microphone")
+        self.win.navigate("dictionary")
+        self.win.heard.set_text("Re voice")
+        self.win.corrected.set_text("Revoice")
+        self.win.add_term.clicked()
+        self.win.heard.set_text("re voice")
+        self.win.corrected.set_text("ReVoice")
+        self.win.add_term.clicked()
+        self.assertEqual(self.app.store.settings["dictionary"], {"re voice": "ReVoice"})
+        self.win.save_term(remove="re voice")
+        self.assertEqual(self.app.store.settings["dictionary"], {})

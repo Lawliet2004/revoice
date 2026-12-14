@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 if __name__ == "__main__":
     if "--help" in sys.argv or "-h" in sys.argv:
@@ -30,7 +30,10 @@ from .config import (
     APP_ID, CLAUDE_LOGIN_HOME, LOGIN_HOME, Store, api_key, claude_available, claude_token, codex_token,
     save_api_key, valid_text,
 )
-from .desktop import ClipboardError, KDE, WAYLAND, FocusService, KdeShortcut, Paste, PortalShortcut, copy_text, session_bus
+from .desktop import (
+    ClipboardError, KDE, WAYLAND, FocusService, KdeShortcut, Paste, PortalShortcut,
+    WaylandShortcut, X11Shortcut, copy_text, session_bus,
+)
 from .speech import Recording
 from .ui import Window
 from .visuals import Pill
@@ -120,12 +123,30 @@ class App(Gtk.Application):
         try:
             self.bus = session_bus()
             self.focus = FocusService(self.bus)
-            shortcuts = KdeShortcut if KDE else PortalShortcut
-            self.shortcuts = shortcuts(self.bus, self.shortcut_press, self.shortcut_release, self.shortcut_abort,
-                                      self.report_shortcut, self.shortcut_changed)
-            self.paste = Paste(self.focus, lambda: bool(getattr(self.shortcuts, "modifier_mask", None)))
+            if KDE:
+                self.shortcuts = KdeShortcut(
+                    self.bus, self.shortcut_press, self.shortcut_release, self.shortcut_abort,
+                    self.report_shortcut, self.shortcut_changed,
+                )
+            elif not WAYLAND:
+                try:
+                    self.shortcuts = X11Shortcut(
+                        self.bus, self.shortcut_press, self.shortcut_release, self.shortcut_abort,
+                        self.report_shortcut, self.shortcut_changed,
+                    )
+                except OSError:
+                    self.shortcuts = WaylandShortcut(
+                        self.bus, self.shortcut_press, self.shortcut_release, self.shortcut_abort,
+                        self.report_shortcut, self.shortcut_changed,
+                    )
+            else:
+                self.shortcuts = WaylandShortcut(
+                    self.bus, self.shortcut_press, self.shortcut_release, self.shortcut_abort,
+                    self.report_shortcut, self.shortcut_changed,
+                )
+            self.paste = Paste(self.focus, lambda: bool(getattr(self.shortcuts, "modifier_mask", 0)))
             self.register_shortcut()
-        except dbus.DBusException:
+        except (dbus.DBusException, OSError):
             self.shortcut_error = "The desktop shortcut service is unavailable."
         self.pill = Pill(self.toggle, self.cancel)
         self.window = Window(self)
@@ -179,9 +200,14 @@ class App(Gtk.Application):
 
     def register_shortcut(self):
         preferred = self.store.settings["shortcut"]
-        if not KDE and preferred in ("Ctrl+Super", "Shift+Super"):
-            preferred = "Ctrl+Alt+Space"
-        choices = list(dict.fromkeys([preferred, "Shift+Super", "Ctrl+Alt+Space", "Ctrl+Shift+Space"])) if KDE else [preferred]
+        supports_mod_only = bool(getattr(self.shortcuts, "supports_modifier_only", False))
+        fallbacks = (
+            ("Ctrl+Super", "Shift+Super", "Ctrl+Alt+Space", "Ctrl+Shift+Space", "F9")
+            if supports_mod_only else
+            ("Ctrl+Alt+Space", "Ctrl+Shift+Space", "Alt+Shift+Space", "F9")
+        )
+        choices = list(dict.fromkeys([preferred, *fallbacks]))
+        error = ""
         for shortcut in choices:
             error = self.assign_shortcut(shortcut)
             if not error:
@@ -212,6 +238,29 @@ class App(Gtk.Application):
     def shortcut_changed(self, shortcut):
         self.store.set("shortcut", shortcut)
 
+    def is_home_active(self):
+        return bool(
+            self.window
+            and self.window.get_visible()
+            and self.window.is_active()
+            and not self.window.settings_layer.get_visible()
+            and self.window.current == "overview"
+        )
+
+    def blocked_without_text_target(self):
+        if self.window and self.window.get_visible() and self.window.is_active():
+            if self.window.settings_layer.get_visible():
+                return True
+            if self.window.current == "overview":
+                return False
+            if self.window.current == "history":
+                return not self.window.search.has_focus()
+        if not self.store.settings["auto_paste"]:
+            return False
+        if self.focus and hasattr(self.focus, "has_text_target"):
+            return not self.focus.has_text_target()
+        return False
+
     def shortcut_press(self, provisional=False):
         if self.shortcut_capturing or self.quitting or self.shortcut_intent:
             return
@@ -221,6 +270,9 @@ class App(Gtk.Application):
             else:
                 self.toggle()
         elif self.state == "idle":
+            if provisional and self.blocked_without_text_target():
+                self.shortcut_intent = "no_target"
+                return
             self.shortcut_started = time.monotonic()
             if self.start(provisional=provisional):
                 self.shortcut_intent = "start"
@@ -237,7 +289,9 @@ class App(Gtk.Application):
 
     def shortcut_release(self):
         intent, self.shortcut_intent = self.shortcut_intent, ""
-        if intent == "toggle":
+        if intent == "no_target":
+            self.complete("Click a text box first to dictate.", error=True)
+        elif intent == "toggle":
             self.toggle()
         elif self.state == "recording" and intent == "start":
             self.recording.confirm()
@@ -311,14 +365,20 @@ class App(Gtk.Application):
                     break
         if not binary:
             return missing
-        terminal = next((name for name in ("konsole", "kgx", "gnome-terminal", "x-terminal-emulator")
-                         if shutil.which(name)), None)
+        terminal = next((name for name in (
+            "konsole", "xfce4-terminal", "kgx", "gnome-terminal", "alacritty", "kitty", "x-terminal-emulator", "xterm",
+        ) if shutil.which(name)), None)
         if not terminal:
             return no_terminal
         if self.login_process and self.login_process.poll() is None:
             return "Finish signing in from the open terminal or browser."
         watched.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        prefix = [terminal, "--"] if terminal in {"kgx", "gnome-terminal"} else [terminal, "-e"]
+        if terminal in {"kgx", "gnome-terminal", "kitty"}:
+            prefix = [terminal, "--"]
+        elif terminal == "xfce4-terminal":
+            prefix = [terminal, "-x"]
+        else:
+            prefix = [terminal, "-e"]
         if terminal == "konsole":
             prefix.insert(1, "--separate")
         before = watched.stat().st_mtime_ns if watched.exists() else None
@@ -351,6 +411,12 @@ class App(Gtk.Application):
     def start(self, dashboard=False, provisional=False):
         if self.quitting or (self.focus and self.focus.locked):
             return False
+        if not dashboard and self.is_home_active():
+            dashboard = True
+        if not dashboard and self.blocked_without_text_target():
+            if not provisional:
+                self.complete("Click a text box first to dictate.", error=True)
+            return False
         try:
             credential = self.credential()
         except ValueError as error:
@@ -362,7 +428,16 @@ class App(Gtk.Application):
         generation = self.generation
         def emit(kind, *values):
             GLib.idle_add(self.handle, generation, kind, values)
-        self.recording = Recording(self.store.settings, credential, emit)
+        provider = self.store.settings["provider"]
+        codex_auth = self.store.settings["codex_auth"]
+        claude_auth = self.store.settings["claude_auth"]
+        def refresh_credential():
+            if provider == "codex":
+                return codex_token(codex_auth)
+            if provider == "claude":
+                return claude_token(claude_auth)
+            return credential
+        self.recording = Recording(self.store.settings, credential, emit, refresh_credential=refresh_credential)
         try:
             self.recording.start(provisional=provisional)
         except OSError:
@@ -420,8 +495,7 @@ class App(Gtk.Application):
             return False
         if kind == "level" and self.state == "recording":
             self.pill.energy = values[0]
-            if self.dashboard_recording:
-                self.window.update_meter(values[0])
+            self.window.update_meter(values[0])
         elif kind == "partial" and self.state == "recording":
             text = values[0] if values else ""
             if not isinstance(text, str) or not valid_text(text):
@@ -484,6 +558,7 @@ class App(Gtk.Application):
 
     def keep_transcript(self, text, duration):
         self.last_text = text
+        self.window.draft_revision += 1
         try:
             self.store.add(text, duration)
         except OSError:
@@ -533,11 +608,13 @@ class App(Gtk.Application):
             text = self.live_text or self.pill_text
         self.pill.update(
             state, self.hands_free,
-            waveform=settings.get("waveform", "ink"),
+            waveform=settings.get("waveform", "bars"),
             pill_size=settings.get("pill_size", "compact"),
             live=live,
             text=text if isinstance(text, str) else "",
             paper=settings.get("pill_surface") == "paper",
+            surface=settings.get("pill_surface", "charcoal"),
+            position=settings.get("pill_position", "bottom"),
             accent=tone["vars"]["--color-accent"],
             ink=tone["vars"]["--color-ink"],
             sheet=tone["vars"]["--color-sheet"],

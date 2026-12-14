@@ -62,7 +62,12 @@ class DesktopRecoveryTests(unittest.TestCase):
                 {"text": "old words", "duration": 2, "at": old, "audio": "must-not-persist"},
                 {"text": "fresh words", "duration": 1, "at": fresh},
             ]))
-            with patch.multiple(config, SETTINGS=settings, HISTORY=history):
+            class FixedClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return now
+
+            with patch.multiple(config, SETTINGS=settings, HISTORY=history, datetime=FixedClock):
                 store = config.Store()
                 store.add("newer words", 0.5)
                 saved = json.loads(history.read_text())
@@ -165,11 +170,13 @@ class DesktopRecoveryTests(unittest.TestCase):
         shortcut.chord_down = False
         shortcut._set_binding("Ctrl+Super", True, desktop.qt_key("Ctrl+Super")[0])
         ctrl = desktop.MODIFIERS["Ctrl"]
-        shortcut._changed(shortcut.action, [([ctrl | 0x01000010],)])  # Ctrl+Home
+        shortcut._changed(shortcut.action, [([ctrl | 0x01000010],)])  # Ctrl+Home is now recognized
+        self.assertEqual(shortcut.shortcut, "Ctrl+Home")
+        shortcut._changed(shortcut.action, [([ctrl | 0x01001234],)])  # Unrecognized exotic keycode
         self.assertEqual(shortcut.shortcut, "Desktop binding")
         shortcut._changed(shortcut.action, [([ctrl | ord("J")],)])
         self.assertEqual(shortcut.shortcut, "Ctrl+J")
-        shortcut.external.assert_called_once_with("Ctrl+J")
+        self.assertEqual(shortcut.external.call_args_list[-1].args, ("Ctrl+J",))
 
     def test_partial_transcript_is_kept_with_an_error_without_auto_paste(self):
         app = SimpleNamespace(
@@ -180,3 +187,172 @@ class DesktopRecoveryTests(unittest.TestCase):
         app.complete.assert_called_once_with("Connection lost. The partial transcript is available to copy.", error=True)
         app.paste.insert.assert_not_called()
         self.assertIsNone(app.recording)
+
+    def test_x11_shortcut_parsing_and_backend_detection(self):
+        mask, key = desktop.parse_x11_shortcut("Ctrl+Alt+Space")
+        self.assertEqual(mask, desktop.X11_MODIFIER_MASKS["Ctrl"] | desktop.X11_MODIFIER_MASKS["Alt"])
+        self.assertEqual(key, "space")
+        mask2, key2 = desktop.parse_x11_shortcut("Ctrl+Shift+R")
+        self.assertEqual(mask2, desktop.X11_MODIFIER_MASKS["Ctrl"] | desktop.X11_MODIFIER_MASKS["Shift"])
+        self.assertEqual(key2, "r")
+        # Modifier-only, standalone function keys, and punctuation keys work on X11.
+        mask3, key3 = desktop.parse_x11_shortcut("Ctrl+Super")
+        self.assertEqual(mask3, desktop.X11_MODIFIER_MASKS["Ctrl"] | desktop.X11_MODIFIER_MASKS["Super"])
+        self.assertEqual(key3, "")
+        mask4, key4 = desktop.parse_x11_shortcut("F9")
+        self.assertEqual(mask4, 0)
+        self.assertEqual(key4, "F9")
+        mask5, key5 = desktop.parse_x11_shortcut("Ctrl+Grave")
+        self.assertEqual(mask5, desktop.X11_MODIFIER_MASKS["Ctrl"])
+        self.assertEqual(key5, "grave")
+        with self.assertRaises(ValueError):
+            desktop.parse_x11_shortcut("A")
+        with self.assertRaises(ValueError):
+            desktop.parse_x11_shortcut("Ctrl")
+        with patch.object(desktop, "KDE", False), patch.object(desktop, "WAYLAND", False):
+            self.assertEqual(desktop.shortcut_backend_name(), "X11 Global Hotkey")
+        with patch.object(desktop, "KDE", True):
+            self.assertEqual(desktop.shortcut_backend_name(), "KDE Global Shortcuts")
+        with patch.object(desktop, "KDE", False), patch.object(desktop, "WAYLAND", True):
+            self.assertEqual(desktop.shortcut_backend_name(), "Desktop Portal")
+
+    def test_raw_key_state_supports_modifier_chords_regular_combos_and_standalone_keys(self):
+        state = desktop._RawKeyState({
+            "Ctrl": {37, 105},
+            "Shift": {50, 62},
+            "Alt": {64, 108},
+            "Super": {133, 134},
+        })
+        ctrl_super = desktop.X11_MODIFIER_MASKS["Ctrl"] | desktop.X11_MODIFIER_MASKS["Super"]
+        state.set_binding(ctrl_super, set(), True)
+        # Press Ctrl then Super -> provisional press, release -> confirmed release
+        self.assertIsNone(state.on_key(37, True))
+        self.assertEqual(state.on_key(133, True), "press_provisional")
+        self.assertEqual(state.modifier_mask, ctrl_super)
+        # Auto-repeat while held is ignored
+        self.assertIsNone(state.on_key(133, True))
+        self.assertEqual(state.on_key(133, False), "release")
+        self.assertIsNone(state.on_key(37, False))
+        self.assertEqual(state.modifier_mask, 0)
+
+        # Reverse order (Super then Ctrl) also works
+        self.assertIsNone(state.on_key(133, True))
+        self.assertEqual(state.on_key(37, True), "press_provisional")
+        self.assertEqual(state.on_key(37, False), "release")
+        self.assertIsNone(state.on_key(133, False))
+
+        # Pressing an extra key during Ctrl+Super (e.g. Ctrl+Super+Left) aborts cleanly
+        self.assertIsNone(state.on_key(37, True))
+        self.assertEqual(state.on_key(133, True), "press_provisional")
+        self.assertEqual(state.on_key(113, True), "abort")
+        self.assertIsNone(state.on_key(113, False))
+        self.assertIsNone(state.on_key(133, False))
+        self.assertIsNone(state.on_key(37, False))
+
+        # Standalone key (F9 = keycode 75) triggers with no modifiers, ignored with Ctrl
+        state.set_binding(0, {75}, False)
+        self.assertEqual(state.on_key(75, True), "press")
+        self.assertEqual(state.on_key(75, False), "release")
+        self.assertIsNone(state.on_key(37, True))
+        self.assertIsNone(state.on_key(75, True))
+        self.assertIsNone(state.on_key(75, False))
+        self.assertIsNone(state.on_key(37, False))
+
+    def test_register_shortcut_respects_user_choice_without_hardcoded_rejections(self):
+        assigned = []
+
+        class FakeShortcuts:
+            supports_modifier_only = True
+
+            def assign(self, shortcut):
+                assigned.append(shortcut)
+                return shortcut
+
+        app = SimpleNamespace(
+            store=SimpleNamespace(settings={"shortcut": "Ctrl+Super"}, set=Mock()),
+            shortcuts=FakeShortcuts(),
+            report_shortcut=Mock(),
+        )
+        app.assign_shortcut = lambda sc: revoice.App.assign_shortcut(app, sc)
+        with patch.object(revoice, "KDE", False):
+            revoice.App.register_shortcut(app)
+        self.assertEqual(assigned, ["Ctrl+Super"])
+
+    def test_paste_check_target_works_on_x11_and_non_tracking_wayland(self):
+        # X11 focus tracker provides window token -> works outside KDE
+        x11_focus = SimpleNamespace(window=("x11:42", "xfce4-terminal"), locked=False, tracks_focus=True)
+        paste = desktop.Paste(x11_focus)
+        with patch.object(desktop, "KDE", False):
+            paste.check_target(("x11:42", "xfce4-terminal"), lambda: True)
+            with self.assertRaisesRegex(desktop.ClipboardError, "Focus changed"):
+                paste.check_target(("x11:99", "firefox"), lambda: True)
+
+        # GNOME Wayland without active-window API -> tracks_focus=False allows paste when not locked
+        gnome_focus = SimpleNamespace(window=("", ""), locked=False, tracks_focus=False)
+        gnome_paste = desktop.Paste(gnome_focus)
+        with patch.object(desktop, "KDE", False):
+            gnome_paste.check_target(("", ""), lambda: True)
+            gnome_focus.locked = True
+            with self.assertRaisesRegex(desktop.ClipboardError, "Focus changed"):
+                gnome_paste.check_target(("", ""), lambda: True)
+
+    def test_paste_prepare_keyboard_prefers_xtest_on_x11_without_uinput(self):
+        focus = SimpleNamespace(window=("x11:42", "firefox"), locked=False, tracks_focus=True, bus=None)
+        paste = desktop.Paste(focus)
+        fake_xtest = Mock()
+        with patch.object(desktop, "WAYLAND", False), patch.object(desktop, "_XTestKeyboard", return_value=fake_xtest):
+            paste.prepare_keyboard()
+            paste.send_keys(False)
+        self.assertIs(paste.keyboard, fake_xtest)
+        fake_xtest.send_paste.assert_called_once_with(False)
+
+    def test_sources_falls_back_to_arecord_when_pactl_unavailable(self):
+        alsa_output = (
+            "**** List of CAPTURE Hardware Devices ****\n"
+            "card 0: PCH [HDA Intel PCH], device 0: ALC256 Analog [ALC256 Analog]\n"
+        )
+        fake_res = SimpleNamespace(stdout=alsa_output, returncode=0)
+        with patch.object(desktop.shutil, "which", side_effect=lambda cmd: "/usr/bin/arecord" if cmd == "arecord" else None), \
+             patch.object(desktop.subprocess, "run", return_value=fake_res):
+            rows = desktop.sources()
+        self.assertEqual(rows, [("alsa:plughw:0,0", "HDA Intel PCH · ALC256 Analog")])
+
+    def test_wayland_shortcut_switches_between_portal_and_evdev(self):
+        bus = Mock()
+        with patch.object(desktop.PortalShortcut, "is_available", return_value=True), \
+             patch.object(desktop.EvdevShortcut, "available", return_value=True):
+            ws = desktop.WaylandShortcut(bus, Mock(), Mock(), Mock(), Mock(), Mock())
+            self.assertTrue(ws.supports_modifier_only)
+            fake_portal = Mock(backend_name="Desktop Portal")
+            fake_portal.assign.return_value = "Ctrl+Alt+Space"
+            fake_evdev = Mock(backend_name="Linux Input")
+            fake_evdev.assign.return_value = "Ctrl+Super"
+            with patch.object(desktop, "PortalShortcut", return_value=fake_portal), \
+                 patch.object(desktop, "EvdevShortcut", return_value=fake_evdev):
+                self.assertEqual(ws.assign("Ctrl+Alt+Space"), "Ctrl+Alt+Space")
+                self.assertEqual(ws.backend_name, "Desktop Portal")
+                self.assertEqual(ws.assign("Ctrl+Super"), "Ctrl+Super")
+                self.assertEqual(ws.backend_name, "Linux Input")
+                fake_portal.close.assert_called_once()
+            ws.close()
+
+    def test_focus_service_blocks_missing_or_non_editable_text_targets(self):
+        focus = object.__new__(desktop.FocusService)
+        focus.window = ("", "")
+        focus.editable = None
+        with patch.object(desktop, "KDE", True):
+            self.assertFalse(focus.has_text_target())
+            focus.Changed("win-1", "google-chrome")
+            self.assertIsNone(focus.editable)
+            self.assertTrue(focus.has_text_target())
+            focus.editable = False
+            self.assertFalse(focus.has_text_target())
+            focus.editable = True
+            self.assertTrue(focus.has_text_target())
+            # Terminals remain valid targets even if AT-SPI marks them non-editable
+            focus.Changed("win-2", "konsole")
+            focus.editable = False
+            self.assertTrue(focus.has_text_target())
+            # Switching to desktop (empty token) clears editable state and blocks
+            focus.Changed("", "")
+            self.assertFalse(focus.has_text_target())

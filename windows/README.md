@@ -12,6 +12,8 @@ Revoice keeps its settings and text library under `%LOCALAPPDATA%\Revoice`. The 
 
 The Windows build uses tap-to-start and tap-to-stop. The dashboard displays recording state. The launcher and global shortcut passed under Wine with synthetic audio. Physical microphone capture on Windows and live provider sign-in still need verification.
 
+Use **Dictionary** to save phrase replacements on this device. For example, replace “re voice” with “Revoice”. Corrections apply before a transcript enters the library. **Clean up** tidies spacing and removes common English fillers from the editor. Press **Ctrl+Z** to undo or **Ctrl+Enter** to copy.
+
 ## Build the portable ZIP on Linux
 
 Run `./build-windows.sh` from the project root with `curl`, `tar`, `sha256sum`, `python3`, and `uv` available. The build downloads a pinned Windows runtime and binary wheels, verifies the runtime checksum, and writes `dist/revoice-windows-x64.zip`.

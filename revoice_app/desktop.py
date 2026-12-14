@@ -1,5 +1,8 @@
 """Desktop shortcuts, focused window tracking, and clipboard-safe insertion."""
 
+import ctypes
+import ctypes.util
+import json
 import os
 import re
 import select
@@ -15,27 +18,74 @@ from pathlib import Path
 import dbus
 import dbus.service
 from dbus.mainloop.glib import DBusGMainLoop
-from evdev import UInput, ecodes
-from evdev.uinput import UInputError
+import gi
+
+gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gio, GLib
 
-from .config import APP_ID
+try:
+    import evdev
+    from evdev import InputDevice, UInput, ecodes
+    from evdev.uinput import UInputError
+except ImportError:
+    evdev = InputDevice = UInput = ecodes = None
+
+    class UInputError(OSError):
+        pass
+
+from .config import APP_ID, DATA
 
 ROOT = Path(__file__).resolve().parent.parent
 WAYLAND_CLIPBOARD = ROOT / "build/revoice-clipboard"
+REMOTE_DESKTOP_TOKEN = DATA / "remote-desktop.token"
 KDE = any(part.lower() in ("kde", "plasma")
           for part in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":"))
 WAYLAND = bool(os.environ.get("WAYLAND_DISPLAY"))
+MODIFIER_ORDER = ("Ctrl", "Shift", "Alt", "Super")
 MODIFIERS = {"Ctrl": 0x04000000, "Shift": 0x02000000,
              "Alt": 0x08000000, "Super": 0x10000000}
 KWIN_MODIFIERS = {"Alt": 1 << 3, "Ctrl": 1 << 4, "Shift": 1 << 5, "Super": 1 << 6}
 MODIFIER_CONFIRMATION_MS = 150
 PASTE_CLIPBOARD_GRACE = .9
 BROWSER_PASTE_GRACE = 2.0
-PASTE_READ_TIMEOUT = 2.0
-NAMED_KEYS = {"Space": 0x20, "Tab": 0x01000001, "Enter": 0x01000004,
-              "Backspace": 0x01000003, "Escape": 0x01000000,
-              **{f"F{index}": 0x0100002F + index for index in range(1, 13)}}
+PASTE_READ_TIMEOUT = 1.0
+NAMED_KEYS = {
+    "Space": 0x20,
+    "Tab": 0x01000001,
+    "Backspace": 0x01000003,
+    "Enter": 0x01000004,
+    "Escape": 0x01000000,
+    "Insert": 0x01000006,
+    "Delete": 0x01000007,
+    "Pause": 0x01000008,
+    "Print": 0x01000009,
+    "Home": 0x01000010,
+    "End": 0x01000011,
+    "Left": 0x01000012,
+    "Up": 0x01000013,
+    "Right": 0x01000014,
+    "Down": 0x01000015,
+    "PageUp": 0x01000016,
+    "PageDown": 0x01000017,
+    "ScrollLock": 0x01000026,
+    "Menu": 0x01000055,
+    "Grave": 0x60,
+    "Minus": 0x2D,
+    "Equal": 0x3D,
+    "BracketLeft": 0x5B,
+    "BracketRight": 0x5D,
+    "Backslash": 0x5C,
+    "Semicolon": 0x3B,
+    "Apostrophe": 0x27,
+    "Comma": 0x2C,
+    "Period": 0x2E,
+    "Slash": 0x2F,
+    **{f"F{index}": 0x0100002F + index for index in range(1, 25)},
+}
+STANDALONE_KEYS = frozenset({
+    *(f"F{index}" for index in range(1, 25)),
+    "Pause", "Insert", "ScrollLock", "Print", "Menu",
+})
 KWIN = "org.kde.KWin"
 ACCEL = "org.kde.kglobalaccel"
 COMPONENT = ACCEL + ".Component"
@@ -43,7 +93,10 @@ SET_PRESENT = 2
 NO_AUTOLOAD = 4
 MARKER = "application/x-revoice-paste-"
 TEXT_MIMES = ("text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT")
-TERMINAL = re.compile(r"terminal|konsole|alacritty|kitty|wezterm|foot|ghostty|xterm|terminator|tilix|ptyxis|yakuake|contour", re.I)
+TERMINAL = re.compile(
+    r"terminal|konsole|alacritty|kitty|wezterm|foot|ghostty|xterm|terminator|tilix|ptyxis|yakuake|contour|rxvt|sakura|guake|tilda|\bst\b",
+    re.I,
+)
 BROWSER = re.compile(r"chrom|firefox|brave|edge|vivaldi|librewolf|waterfox|epiphany|falkon|qutebrowser|opera|webkit", re.I)
 
 
@@ -54,22 +107,42 @@ def clipboard_grace(app_class):
     return PASTE_CLIPBOARD_GRACE
 
 
-def qt_key(shortcut):
-    key = 0
-    modifiers = 0
-    for part in shortcut.split("+"):
+def parse_shortcut(shortcut):
+    """Parse any user-chosen shortcut into (ordered_modifiers, key_name, modifier_only)."""
+    if not isinstance(shortcut, str) or not shortcut.strip():
+        raise ValueError("Choose a key or key combination.")
+    mods = []
+    key = ""
+    for raw_part in shortcut.split("+"):
+        part = raw_part.strip()
+        if not part:
+            raise ValueError("Choose a valid key combination.")
         if part in MODIFIERS:
-            modifiers |= MODIFIERS[part]
+            if part not in mods:
+                mods.append(part)
         elif not key and (part in NAMED_KEYS or (len(part) == 1 and part.isascii() and part.isalnum())):
-            key = NAMED_KEYS.get(part) or ord(part.upper())
+            key = part if part in NAMED_KEYS else part.upper()
         else:
-            raise ValueError("Use Ctrl, Shift, Alt or Super with a letter, digit, Space or function key.")
-    if not modifiers or (not key and modifiers.bit_count() < 2):
-        raise ValueError("Choose at least two modifier keys, or a modifier and a regular key.")
-    return modifiers | key, not key
+            raise ValueError("Use modifiers (Ctrl, Shift, Alt, Super) and/or a supported key.")
+    ordered_mods = tuple(m for m in MODIFIER_ORDER if m in mods)
+    if not key and len(ordered_mods) < 2:
+        raise ValueError("Choose at least two modifier keys, a modifier with a regular key, or a function/special key.")
+    if key and not ordered_mods and key not in STANDALONE_KEYS:
+        raise ValueError("Add a modifier key (Ctrl, Shift, Alt, or Super), or choose a function/special key.")
+    return ordered_mods, key, not key
+
+
+def qt_key(shortcut):
+    mods, key, modifier_only = parse_shortcut(shortcut)
+    modifiers = sum(MODIFIERS[m] for m in mods)
+    key_code = (NAMED_KEYS.get(key) or ord(key)) if key else 0
+    return modifiers | key_code, modifier_only
 
 
 class KdeShortcut:
+    supports_modifier_only = True
+    backend_name = "KDE Global Shortcuts"
+
     def __init__(self, bus, press, release, abort, report, external):
         self.bus = bus
         self.press = press
@@ -230,12 +303,12 @@ class KdeShortcut:
             return
         if key == self.binding_key:
             return
-        mods = [name for name, mask in MODIFIERS.items() if key & mask]
+        mods = [name for name in MODIFIER_ORDER if key & MODIFIERS[name]]
         base = key & 0x01FFFFFF
         name = next((name for name, code in NAMED_KEYS.items() if code == base), "")
         if not name and (48 <= base <= 57 or 65 <= base <= 90):
             name = chr(base)
-        if not mods or (base and not name) or (not base and len(mods) < 2):
+        if (base and not name) or (not base and len(mods) < 2) or (base and not mods and name not in STANDALONE_KEYS):
             self._set_binding("Desktop binding", not base, key)
             return
         shortcut = "+".join([*mods, name] if name else mods)
@@ -257,8 +330,93 @@ class KdeShortcut:
             match.remove()
 
 
+X11_KEY_PRESS = 2
+X11_KEY_RELEASE = 3
+X11_GENERIC_EVENT = 35
+X11_GRAB_MODE_ASYNC = 1
+X11_QUEUED_AFTER_READING = 1
+X11_LOCK_MASK = 1 << 1
+X11_MOD2_MASK = 1 << 4
+XI_ALL_MASTER_DEVICES = 1
+XI_RAW_KEY_PRESS = 13
+XI_RAW_KEY_RELEASE = 14
+XI_KEY_REPEAT = 1 << 16
+X11_MODIFIER_MASKS = {
+    "Shift": 1 << 0,
+    "Ctrl": 1 << 2,
+    "Alt": 1 << 3,
+    "Super": 1 << 6,
+}
+X11_MODIFIER_KEYSYMS = {
+    "Ctrl": ("Control_L", "Control_R"),
+    "Shift": ("Shift_L", "Shift_R"),
+    "Alt": ("Alt_L", "Alt_R", "Meta_L", "Meta_R"),
+    "Super": ("Super_L", "Super_R", "Hyper_L", "Hyper_R"),
+}
+X11_KEYSYMS = {
+    "Space": "space",
+    "Tab": "Tab",
+    "Enter": "Return",
+    "Backspace": "BackSpace",
+    "Escape": "Escape",
+    "Insert": "Insert",
+    "Delete": "Delete",
+    "Pause": "Pause",
+    "Print": "Print",
+    "Home": "Home",
+    "End": "End",
+    "Left": "Left",
+    "Up": "Up",
+    "Right": "Right",
+    "Down": "Down",
+    "PageUp": "Page_Up",
+    "PageDown": "Page_Down",
+    "ScrollLock": "Scroll_Lock",
+    "Menu": "Menu",
+    "Grave": "grave",
+    "Minus": "minus",
+    "Equal": "equal",
+    "BracketLeft": "bracketleft",
+    "BracketRight": "bracketright",
+    "Backslash": "backslash",
+    "Semicolon": "semicolon",
+    "Apostrophe": "apostrophe",
+    "Comma": "comma",
+    "Period": "period",
+    "Slash": "slash",
+    **{f"F{index}": f"F{index}" for index in range(1, 25)},
+}
+
+
+def portal_trigger(shortcut):
+    """Format a Revoice shortcut using XDG GlobalShortcuts preferred_trigger syntax."""
+    mods, key, modifier_only = parse_shortcut(shortcut)
+    if modifier_only:
+        raise ValueError("This Wayland portal requires a regular or function key (modifier-only shortcuts need KDE Plasma, X11, or input-group access).")
+    mod_names = {"Ctrl": "CTRL", "Shift": "SHIFT", "Alt": "ALT", "Super": "LOGO"}
+    parts = [mod_names[m] for m in mods]
+    if key:
+        parts.append(X11_KEYSYMS.get(key, key.lower() if len(key) == 1 else key))
+    return "+".join(parts)
+
+
 class PortalShortcut:
-    """Portal-owned bindings for desktops outside KDE."""
+    """Portal-owned bindings for Wayland desktops outside KDE."""
+
+    supports_modifier_only = False
+    backend_name = "Desktop Portal"
+
+    @staticmethod
+    def is_available(bus):
+        try:
+            props = dbus.Interface(
+                bus.get_object("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop"),
+                "org.freedesktop.DBus.Properties",
+            )
+            props.Get("org.freedesktop.portal.GlobalShortcuts", "version")
+            return True
+        except dbus.DBusException:
+            return False
 
     def __init__(self, bus, press, release, _abort, report, _external):
         self.bus, self.press, self.release, self.report = bus, press, release, report
@@ -282,8 +440,9 @@ class PortalShortcut:
         path = "/org/freedesktop/portal/desktop/request/" + sender + "/" + token
 
         def response(code, results):
+            if match in self.request_matches:
+                self.request_matches.remove(match)
             match.remove()
-            self.request_matches.remove(match)
             if code:
                 self.report("", False, "The desktop shortcut permission was declined.")
             else:
@@ -299,19 +458,16 @@ class PortalShortcut:
         try:
             getattr(self.portal, method)(*args, dbus.Dictionary(options, signature="sv"))
         except dbus.DBusException:
+            if match in self.request_matches:
+                self.request_matches.remove(match)
             match.remove()
-            self.request_matches.remove(match)
             self.report("", False, "This desktop did not offer global shortcuts.")
+            raise ValueError("This desktop did not offer global shortcuts.") from None
 
     def assign(self, shortcut):
-        _, modifier = qt_key(shortcut)
-        if modifier:
-            raise ValueError("Modifier-only shortcuts are available on KDE Plasma. Choose a regular key here.")
+        trigger = portal_trigger(shortcut)
         self.shortcut = shortcut
         self._close_session()
-        trigger = "+".join({"Ctrl": "CTRL", "Shift": "SHIFT", "Alt": "ALT", "Super": "LOGO",
-                            "Space": "space", "Enter": "Return"}.get(k, k.lower() if len(k) == 1 else k)
-                           for k in shortcut.split("+"))
 
         def created(results):
             self.session = dbus.ObjectPath(results["session_handle"])
@@ -349,26 +505,925 @@ class PortalShortcut:
             match.remove()
 
 
+class _RawKeyState:
+    """Shared press/release/chord state machine for raw keycode streams (XInput2 and evdev)."""
+
+    def __init__(self, mod_codes):
+        self.mod_codes = {name: set(codes) for name, codes in mod_codes.items()}
+        self.all_mod_codes = set().union(*self.mod_codes.values()) if self.mod_codes else set()
+        self.down = set()
+        self.binding = None  # (required_mod_mask, trigger_codes_set, modifier_only)
+        self.active = False
+        self.tainted = False
+
+    @property
+    def modifier_mask(self):
+        mask = 0
+        for name, codes in self.mod_codes.items():
+            if self.down & codes:
+                mask |= X11_MODIFIER_MASKS[name]
+        return mask
+
+    def set_binding(self, required_mask, trigger_codes, modifier_only):
+        was_active = self.active
+        self.binding = (required_mask, set(trigger_codes), bool(modifier_only))
+        self.active = False
+        self.tainted = False
+        return "abort" if was_active else None
+
+    def reset(self):
+        was_active = self.active
+        self.down.clear()
+        self.active = False
+        self.tainted = False
+        return "abort" if was_active else None
+
+    def on_key(self, keycode, pressed):
+        if pressed:
+            if keycode in self.down:
+                return None
+            self.down.add(keycode)
+        else:
+            if keycode not in self.down:
+                return None
+            self.down.discard(keycode)
+
+        binding = self.binding
+        if not binding:
+            if not self.down:
+                self.tainted = False
+            return None
+
+        required_mask, trigger_codes, modifier_only = binding
+        current_mods = self.modifier_mask
+        non_mod_down = self.down - self.all_mod_codes
+
+        if modifier_only:
+            if pressed:
+                if self.active:
+                    if non_mod_down or (current_mods & ~required_mask):
+                        self.active = False
+                        self.tainted = True
+                        return "abort"
+                elif not self.tainted and current_mods == required_mask and not non_mod_down:
+                    self.active = True
+                    return "press_provisional"
+                elif non_mod_down or (current_mods & ~required_mask):
+                    self.tainted = True
+            else:
+                result = None
+                if self.active and (current_mods & required_mask) != required_mask:
+                    self.active = False
+                    result = "release"
+                if not self.down:
+                    self.tainted = False
+                return result
+            return None
+
+        # Regular modifier+key or standalone key shortcut.
+        if pressed:
+            if not self.active and keycode in trigger_codes and current_mods == required_mask:
+                self.active = True
+                return "press"
+        else:
+            if self.active and keycode in trigger_codes:
+                self.active = False
+                return "release"
+        return None
+
+
+class _XKeyEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("window", ctypes.c_ulong),
+        ("root", ctypes.c_ulong),
+        ("subwindow", ctypes.c_ulong),
+        ("time", ctypes.c_ulong),
+        ("x", ctypes.c_int),
+        ("y", ctypes.c_int),
+        ("x_root", ctypes.c_int),
+        ("y_root", ctypes.c_int),
+        ("state", ctypes.c_uint),
+        ("keycode", ctypes.c_uint),
+        ("same_screen", ctypes.c_int),
+    ]
+
+
+class _XGenericEventCookie(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("extension", ctypes.c_int),
+        ("evtype", ctypes.c_int),
+        ("cookie", ctypes.c_uint),
+        ("data", ctypes.c_void_p),
+    ]
+
+
+class _XIValuatorState(ctypes.Structure):
+    _fields_ = [
+        ("mask_len", ctypes.c_int),
+        ("mask", ctypes.POINTER(ctypes.c_ubyte)),
+        ("values", ctypes.POINTER(ctypes.c_double)),
+    ]
+
+
+class _XIRawEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("serial", ctypes.c_ulong),
+        ("send_event", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("extension", ctypes.c_int),
+        ("evtype", ctypes.c_int),
+        ("time", ctypes.c_ulong),
+        ("deviceid", ctypes.c_int),
+        ("sourceid", ctypes.c_int),
+        ("detail", ctypes.c_int),
+        ("flags", ctypes.c_int),
+        ("valuators", _XIValuatorState),
+        ("raw_values", ctypes.POINTER(ctypes.c_double)),
+    ]
+
+
+class _XIEventMask(ctypes.Structure):
+    _fields_ = [
+        ("deviceid", ctypes.c_int),
+        ("mask_len", ctypes.c_int),
+        ("mask", ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+class _XEvent(ctypes.Union):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("xkey", _XKeyEvent),
+        ("xcookie", _XGenericEventCookie),
+        ("pad", ctypes.c_long * 24),
+    ]
+
+
+class _XErrorEvent(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int),
+        ("display", ctypes.c_void_p),
+        ("resourceid", ctypes.c_ulong),
+        ("serial", ctypes.c_ulong),
+        ("error_code", ctypes.c_ubyte),
+        ("request_code", ctypes.c_ubyte),
+        ("minor_code", ctypes.c_ubyte),
+    ]
+
+
+_X11_ERROR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(_XErrorEvent))
+
+
+def _load_x11():
+    lib_name = ctypes.util.find_library("X11") or "libX11.so.6"
+    lib = ctypes.CDLL(lib_name)
+    lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    lib.XOpenDisplay.restype = ctypes.c_void_p
+    lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    lib.XCloseDisplay.restype = ctypes.c_int
+    lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    lib.XDefaultRootWindow.restype = ctypes.c_ulong
+    lib.XConnectionNumber.argtypes = [ctypes.c_void_p]
+    lib.XConnectionNumber.restype = ctypes.c_int
+    lib.XStringToKeysym.argtypes = [ctypes.c_char_p]
+    lib.XStringToKeysym.restype = ctypes.c_ulong
+    lib.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    lib.XKeysymToKeycode.restype = ctypes.c_ubyte
+    lib.XGrabKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong,
+                             ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.XGrabKey.restype = ctypes.c_int
+    lib.XUngrabKey.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint, ctypes.c_ulong]
+    lib.XUngrabKey.restype = ctypes.c_int
+    lib.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.XSync.restype = ctypes.c_int
+    lib.XFlush.argtypes = [ctypes.c_void_p]
+    lib.XFlush.restype = ctypes.c_int
+    lib.XPending.argtypes = [ctypes.c_void_p]
+    lib.XPending.restype = ctypes.c_int
+    lib.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XEvent)]
+    lib.XNextEvent.restype = ctypes.c_int
+    lib.XEventsQueued.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.XEventsQueued.restype = ctypes.c_int
+    lib.XPeekEvent.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XEvent)]
+    lib.XPeekEvent.restype = ctypes.c_int
+    lib.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+    lib.XSetErrorHandler.restype = ctypes.c_void_p
+    lib.XQueryExtension.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                                    ctypes.POINTER(ctypes.c_int)]
+    lib.XQueryExtension.restype = ctypes.c_int
+    lib.XGetEventData.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XGenericEventCookie)]
+    lib.XGetEventData.restype = ctypes.c_int
+    lib.XFreeEventData.argtypes = [ctypes.c_void_p, ctypes.POINTER(_XGenericEventCookie)]
+    lib.XFreeEventData.restype = None
+    lib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    lib.XInternAtom.restype = ctypes.c_ulong
+    lib.XGetWindowProperty.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+        ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.XGetWindowProperty.restype = ctypes.c_int
+    lib.XFree.argtypes = [ctypes.c_void_p]
+    lib.XFree.restype = ctypes.c_int
+    lib.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char * 32]
+    lib.XQueryKeymap.restype = ctypes.c_int
+    if hasattr(lib, "XkbSetDetectableAutoRepeat"):
+        lib.XkbSetDetectableAutoRepeat.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int)]
+        lib.XkbSetDetectableAutoRepeat.restype = ctypes.c_int
+    return lib
+
+
+def _load_xi():
+    lib_name = ctypes.util.find_library("Xi") or "libXi.so.6"
+    lib = ctypes.CDLL(lib_name)
+    lib.XIQueryVersion.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
+    lib.XIQueryVersion.restype = ctypes.c_int
+    lib.XISelectEvents.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(_XIEventMask), ctypes.c_int]
+    lib.XISelectEvents.restype = ctypes.c_int
+    return lib
+
+
+def _load_xtst():
+    lib_name = ctypes.util.find_library("Xtst") or "libXtst.so.6"
+    lib = ctypes.CDLL(lib_name)
+    lib.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+    lib.XTestFakeKeyEvent.restype = ctypes.c_int
+    return lib
+
+
+def parse_x11_shortcut(shortcut):
+    """Validate and split a Revoice shortcut into (x11_mod_mask, x11_keysym_name)."""
+    mods, key, _modifier_only = parse_shortcut(shortcut)
+    mask = sum(X11_MODIFIER_MASKS[m] for m in mods)
+    key_name = X11_KEYSYMS.get(key, key.lower() if len(key) == 1 else key) if key else ""
+    return mask, key_name
+
+
+class X11Shortcut:
+    """Native X11 global hotkeys via XInput2 raw key events (with XGrabKey fallback)."""
+
+    backend_name = "X11 Global Hotkey"
+
+    def __init__(self, _bus, press, release, abort, report, _external):
+        self.press = press
+        self.release = release
+        self.abort = abort
+        self.report = report
+        self.x11 = _load_x11()
+        self.display = self.x11.XOpenDisplay(None)
+        if not self.display:
+            raise OSError("Could not open X11 display for global shortcuts.")
+        self.root = self.x11.XDefaultRootWindow(self.display)
+        self.lock = threading.Lock()
+        self.wake_r, self.wake_w = os.pipe()
+        self.stop_event = threading.Event()
+        self.shortcut = ""
+        self.binding = None  # XGrabKey fallback: (keycode, mod_mask)
+        self.held = False
+        self.xi_opcode = 0
+        self.use_xi2 = False
+        self.supports_modifier_only = False
+        self._state = _RawKeyState(self._resolve_modifier_keycodes())
+        self._init_xi2()
+        self.thread = threading.Thread(target=self._loop, name="revoice-x11-shortcut", daemon=True)
+        self.thread.start()
+
+    @property
+    def modifier_mask(self):
+        return self._state.modifier_mask if self.use_xi2 else 0
+
+    def _resolve_modifier_keycodes(self):
+        mod_codes = {}
+        for mod_name, keysyms in X11_MODIFIER_KEYSYMS.items():
+            codes = set()
+            for sym_name in keysyms:
+                keysym = self.x11.XStringToKeysym(sym_name.encode("ascii"))
+                if keysym:
+                    code = int(self.x11.XKeysymToKeycode(self.display, keysym))
+                    if code:
+                        codes.add(code)
+            mod_codes[mod_name] = codes
+        return mod_codes
+
+    def _init_xi2(self):
+        try:
+            xi = _load_xi()
+            opcode = ctypes.c_int(0)
+            first_ev = ctypes.c_int(0)
+            first_err = ctypes.c_int(0)
+            if not self.x11.XQueryExtension(
+                self.display, b"XInputExtension",
+                ctypes.byref(opcode), ctypes.byref(first_ev), ctypes.byref(first_err),
+            ):
+                return
+            major, minor = ctypes.c_int(2), ctypes.c_int(0)
+            if xi.XIQueryVersion(self.display, ctypes.byref(major), ctypes.byref(minor)) != 0 or major.value < 2:
+                return
+            mask_buf = (ctypes.c_ubyte * 4)(0, 0, 0, 0)
+            mask_buf[XI_RAW_KEY_PRESS >> 3] |= 1 << (XI_RAW_KEY_PRESS & 7)
+            mask_buf[XI_RAW_KEY_RELEASE >> 3] |= 1 << (XI_RAW_KEY_RELEASE & 7)
+            ev_mask = _XIEventMask(XI_ALL_MASTER_DEVICES, 4, mask_buf)
+            xi.XISelectEvents(self.display, self.root, ctypes.byref(ev_mask), 1)
+            if hasattr(self.x11, "XkbSetDetectableAutoRepeat"):
+                supported = ctypes.c_int(0)
+                self.x11.XkbSetDetectableAutoRepeat(self.display, 1, ctypes.byref(supported))
+            self.x11.XSync(self.display, 0)
+            self.xi_opcode = opcode.value
+            self.use_xi2 = True
+            self.supports_modifier_only = True
+        except OSError:
+            self.use_xi2 = False
+            self.supports_modifier_only = False
+
+    def _wake(self):
+        try:
+            os.write(self.wake_w, b"w")
+        except OSError:
+            pass
+
+    def _grab_variants(self, keycode, mask):
+        for extra in (0, X11_LOCK_MASK, X11_MOD2_MASK, X11_LOCK_MASK | X11_MOD2_MASK):
+            self.x11.XGrabKey(
+                self.display, keycode, mask | extra, self.root,
+                1, X11_GRAB_MODE_ASYNC, X11_GRAB_MODE_ASYNC,
+            )
+
+    def _ungrab_variants(self, keycode, mask):
+        for extra in (0, X11_LOCK_MASK, X11_MOD2_MASK, X11_LOCK_MASK | X11_MOD2_MASK):
+            self.x11.XUngrabKey(self.display, keycode, mask | extra, self.root)
+
+    def assign(self, shortcut):
+        mask, key_name = parse_x11_shortcut(shortcut)
+        modifier_only = not key_name
+        trigger_codes = set()
+        keycode = 0
+        if key_name:
+            keysym = self.x11.XStringToKeysym(key_name.encode("ascii"))
+            if not keysym:
+                raise ValueError(f"Couldn’t map key '{key_name}' on this keyboard layout.")
+            keycode = int(self.x11.XKeysymToKeycode(self.display, keysym))
+            if not keycode:
+                raise ValueError(f"Key '{key_name}' is not available on this X11 keyboard layout.")
+            trigger_codes.add(keycode)
+
+        if self.use_xi2:
+            with self.lock:
+                self._state.mod_codes = self._resolve_modifier_keycodes()
+                self._state.all_mod_codes = set().union(*self._state.mod_codes.values())
+                if modifier_only:
+                    for mod_name, mod_bit in X11_MODIFIER_MASKS.items():
+                        if (mask & mod_bit) and not self._state.mod_codes.get(mod_name):
+                            raise ValueError(f"Modifier '{mod_name}' is not available on this keyboard layout.")
+                action = self._state.set_binding(mask, trigger_codes, modifier_only)
+                self.shortcut = shortcut
+            if action == "abort":
+                GLib.idle_add(self.abort)
+            self._wake()
+            self.report(shortcut, True, "")
+            return shortcut
+
+        if modifier_only:
+            raise ValueError("Modifier-only shortcuts on X11 require the XInput2 extension (libXi).")
+
+        errors = []
+
+        @_X11_ERROR_HANDLER
+        def on_error(_disp, err_ptr):
+            errors.append(int(err_ptr.contents.error_code))
+            return 0
+
+        with self.lock:
+            previous = self.binding
+            prev_handler = self.x11.XSetErrorHandler(on_error)
+            try:
+                if previous:
+                    self._ungrab_variants(*previous)
+                self.x11.XSync(self.display, 0)
+                errors.clear()
+                self._grab_variants(keycode, mask)
+                self.x11.XSync(self.display, 0)
+                if errors:
+                    self._ungrab_variants(keycode, mask)
+                    if previous:
+                        self._grab_variants(*previous)
+                    self.x11.XSync(self.display, 0)
+                    raise ValueError("That shortcut is already used by another app or your desktop. Try a different combo.")
+                self.binding = (keycode, mask)
+                self.shortcut = shortcut
+                self.held = False
+            finally:
+                self.x11.XSetErrorHandler(prev_handler)
+        self._wake()
+        self.report(shortcut, True, "")
+        return shortcut
+
+    def _dispatch_action(self, action):
+        if action == "press":
+            GLib.idle_add(self.press)
+        elif action == "press_provisional":
+            GLib.idle_add(self.press, True)
+        elif action == "release":
+            GLib.idle_add(self.release)
+        elif action == "abort":
+            GLib.idle_add(self.abort)
+
+    def _is_key_physically_down(self, keycode):
+        if keycode <= 0 or keycode >= 256:
+            return False
+        keymap = (ctypes.c_char * 32)()
+        self.x11.XQueryKeymap(self.display, keymap)
+        return bool(keymap[keycode >> 3][0] & (1 << (keycode & 7)))
+
+    def _loop(self):
+        x_fd = self.x11.XConnectionNumber(self.display)
+        event = _XEvent()
+        peek = _XEvent()
+        while not self.stop_event.is_set():
+            try:
+                readable, _, _ = select.select([x_fd, self.wake_r], [], [], 0.25)
+            except (OSError, ValueError):
+                break
+            if self.wake_r in readable:
+                try:
+                    os.read(self.wake_r, 64)
+                except OSError:
+                    pass
+            if self.stop_event.is_set():
+                break
+            with self.lock:
+                while self.x11.XPending(self.display) > 0:
+                    self.x11.XNextEvent(self.display, ctypes.byref(event))
+                    if self.use_xi2 and event.type == X11_GENERIC_EVENT and event.xcookie.extension == self.xi_opcode:
+                        if self.x11.XGetEventData(self.display, ctypes.byref(event.xcookie)):
+                            try:
+                                evtype = event.xcookie.evtype
+                                if evtype in (XI_RAW_KEY_PRESS, XI_RAW_KEY_RELEASE) and event.xcookie.data:
+                                    raw = ctypes.cast(event.xcookie.data, ctypes.POINTER(_XIRawEvent)).contents
+                                    keycode = int(raw.detail)
+                                    if evtype == XI_RAW_KEY_PRESS:
+                                        if raw.flags & XI_KEY_REPEAT:
+                                            continue
+                                        action = self._state.on_key(keycode, True)
+                                    else:
+                                        # Guard against X11 auto-repeat bounce releases.
+                                        if self._is_key_physically_down(keycode):
+                                            continue
+                                        action = self._state.on_key(keycode, False)
+                                    if action:
+                                        self._dispatch_action(action)
+                            finally:
+                                self.x11.XFreeEventData(self.display, ctypes.byref(event.xcookie))
+                        continue
+                    binding = self.binding
+                    if not binding:
+                        continue
+                    keycode, _mask = binding
+                    if event.type == X11_KEY_PRESS and event.xkey.keycode == keycode:
+                        if not self.held:
+                            self.held = True
+                            GLib.idle_add(self.press)
+                    elif event.type == X11_KEY_RELEASE and event.xkey.keycode == keycode:
+                        if self.x11.XEventsQueued(self.display, X11_QUEUED_AFTER_READING) > 0:
+                            self.x11.XPeekEvent(self.display, ctypes.byref(peek))
+                            if (peek.type == X11_KEY_PRESS
+                                    and peek.xkey.keycode == event.xkey.keycode
+                                    and peek.xkey.time == event.xkey.time):
+                                continue
+                        if self.held:
+                            self.held = False
+                            GLib.idle_add(self.release)
+
+    def close(self):
+        self.stop_event.set()
+        self._wake()
+        if self.thread.is_alive():
+            self.thread.join(timeout=1.0)
+        with self.lock:
+            if self.display:
+                if self.binding:
+                    self._ungrab_variants(*self.binding)
+                    self.binding = None
+                self.x11.XSync(self.display, 0)
+                self.x11.XCloseDisplay(self.display)
+                self.display = None
+        for fd in (self.wake_r, self.wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _evdev_code_map():
+    if ecodes is None:
+        return {}, {}
+    mod_codes = {
+        "Ctrl": {ecodes.KEY_LEFTCTRL, ecodes.KEY_RIGHTCTRL},
+        "Shift": {ecodes.KEY_LEFTSHIFT, ecodes.KEY_RIGHTSHIFT},
+        "Alt": {ecodes.KEY_LEFTALT, ecodes.KEY_RIGHTALT},
+        "Super": {ecodes.KEY_LEFTMETA, ecodes.KEY_RIGHTMETA},
+    }
+    key_codes = {
+        "Space": ecodes.KEY_SPACE,
+        "Tab": ecodes.KEY_TAB,
+        "Backspace": ecodes.KEY_BACKSPACE,
+        "Enter": ecodes.KEY_ENTER,
+        "Escape": ecodes.KEY_ESC,
+        "Insert": ecodes.KEY_INSERT,
+        "Delete": ecodes.KEY_DELETE,
+        "Pause": ecodes.KEY_PAUSE,
+        "Print": ecodes.KEY_SYSRQ,
+        "Home": ecodes.KEY_HOME,
+        "End": ecodes.KEY_END,
+        "Left": ecodes.KEY_LEFT,
+        "Up": ecodes.KEY_UP,
+        "Right": ecodes.KEY_RIGHT,
+        "Down": ecodes.KEY_DOWN,
+        "PageUp": ecodes.KEY_PAGEUP,
+        "PageDown": ecodes.KEY_PAGEDOWN,
+        "ScrollLock": ecodes.KEY_SCROLLLOCK,
+        "Menu": ecodes.KEY_COMPOSE,
+        "Grave": ecodes.KEY_GRAVE,
+        "Minus": ecodes.KEY_MINUS,
+        "Equal": ecodes.KEY_EQUAL,
+        "BracketLeft": ecodes.KEY_LEFTBRACE,
+        "BracketRight": ecodes.KEY_RIGHTBRACE,
+        "Backslash": ecodes.KEY_BACKSLASH,
+        "Semicolon": ecodes.KEY_SEMICOLON,
+        "Apostrophe": ecodes.KEY_APOSTROPHE,
+        "Comma": ecodes.KEY_COMMA,
+        "Period": ecodes.KEY_DOT,
+        "Slash": ecodes.KEY_SLASH,
+    }
+    for ch in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789":
+        code = getattr(ecodes, f"KEY_{ch}", None)
+        if code is not None:
+            key_codes[ch] = code
+    for index in range(1, 25):
+        code = getattr(ecodes, f"KEY_F{index}", None)
+        if code is not None:
+            key_codes[f"F{index}"] = code
+    return mod_codes, key_codes
+
+
+def _open_evdev_keyboards():
+    if evdev is None or InputDevice is None or ecodes is None:
+        return []
+    devices = []
+    for path in evdev.list_devices():
+        try:
+            dev = InputDevice(path)
+        except OSError:
+            continue
+        try:
+            if (dev.name or "").startswith("Revoice"):
+                dev.close()
+                continue
+            keys = set(dev.capabilities().get(ecodes.EV_KEY, ()))
+            if ecodes.KEY_A in keys and ecodes.KEY_SPACE in keys:
+                devices.append(dev)
+            else:
+                dev.close()
+        except OSError:
+            dev.close()
+    return devices
+
+
+class EvdevShortcut:
+    """Direct Linux evdev keyboard listener (used on Wayland when portal is absent or for modifier-only combos)."""
+
+    supports_modifier_only = True
+    backend_name = "Linux Input"
+
+    @staticmethod
+    def available():
+        devs = _open_evdev_keyboards()
+        for dev in devs:
+            dev.close()
+        return bool(devs)
+
+    def __init__(self, _bus, press, release, abort, report, _external):
+        self.press = press
+        self.release = release
+        self.abort = abort
+        self.report = report
+        self.devices = _open_evdev_keyboards()
+        if not self.devices:
+            raise OSError("No readable keyboard input devices found.")
+        mod_codes, self.key_codes = _evdev_code_map()
+        self._state = _RawKeyState(mod_codes)
+        self.lock = threading.Lock()
+        self.wake_r, self.wake_w = os.pipe()
+        self.stop_event = threading.Event()
+        self.shortcut = ""
+        self.thread = threading.Thread(target=self._loop, name="revoice-evdev-shortcut", daemon=True)
+        self.thread.start()
+
+    @property
+    def modifier_mask(self):
+        return self._state.modifier_mask
+
+    def _wake(self):
+        try:
+            os.write(self.wake_w, b"w")
+        except OSError:
+            pass
+
+    def assign(self, shortcut):
+        mods, key, modifier_only = parse_shortcut(shortcut)
+        mask = sum(X11_MODIFIER_MASKS[m] for m in mods)
+        trigger_codes = set()
+        if key:
+            code = self.key_codes.get(key)
+            if code is None:
+                raise ValueError(f"Key '{key}' is not supported by the Linux input backend.")
+            trigger_codes.add(code)
+        with self.lock:
+            action = self._state.set_binding(mask, trigger_codes, modifier_only)
+            self.shortcut = shortcut
+        if action == "abort":
+            GLib.idle_add(self.abort)
+        self._wake()
+        self.report(shortcut, True, "")
+        return shortcut
+
+    def _loop(self):
+        while not self.stop_event.is_set():
+            with self.lock:
+                fds = {dev.fd: dev for dev in self.devices}
+            if not fds:
+                break
+            try:
+                readable, _, _ = select.select([*fds.keys(), self.wake_r], [], [], 0.25)
+            except (OSError, ValueError):
+                break
+            if self.wake_r in readable:
+                try:
+                    os.read(self.wake_r, 64)
+                except OSError:
+                    pass
+            if self.stop_event.is_set():
+                break
+            for fd in readable:
+                if fd == self.wake_r:
+                    continue
+                dev = fds.get(fd)
+                if dev is None:
+                    continue
+                try:
+                    for ev in dev.read():
+                        if ev.type != ecodes.EV_KEY or ev.value == 2:
+                            continue
+                        with self.lock:
+                            action = self._state.on_key(ev.code, ev.value == 1)
+                        if action == "press":
+                            GLib.idle_add(self.press)
+                        elif action == "press_provisional":
+                            GLib.idle_add(self.press, True)
+                        elif action == "release":
+                            GLib.idle_add(self.release)
+                        elif action == "abort":
+                            GLib.idle_add(self.abort)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    with self.lock:
+                        if dev in self.devices:
+                            self.devices.remove(dev)
+                    try:
+                        dev.close()
+                    except OSError:
+                        pass
+
+    def close(self):
+        self.stop_event.set()
+        self._wake()
+        if self.thread.is_alive():
+            self.thread.join(timeout=1.0)
+        with self.lock:
+            for dev in self.devices:
+                try:
+                    dev.close()
+                except OSError:
+                    pass
+            self.devices.clear()
+        for fd in (self.wake_r, self.wake_w):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+class WaylandShortcut:
+    """Adaptive Wayland shortcut manager: uses Desktop Portal by default and evdev when available."""
+
+    def __init__(self, bus, press, release, abort, report, external):
+        self.bus = bus
+        self._callbacks = (press, release, abort, report, external)
+        self.portal_available = PortalShortcut.is_available(bus)
+        self.evdev_available = EvdevShortcut.available()
+        self.supports_modifier_only = self.evdev_available
+        self._active = None
+        self._active_kind = ""
+        self.shortcut = ""
+
+    @property
+    def backend_name(self):
+        if self._active is not None:
+            return self._active.backend_name
+        if self.portal_available:
+            return PortalShortcut.backend_name
+        if self.evdev_available:
+            return EvdevShortcut.backend_name
+        return PortalShortcut.backend_name
+
+    @property
+    def modifier_mask(self):
+        return getattr(self._active, "modifier_mask", 0) or 0
+
+    def _switch(self, kind, cls):
+        if self._active is not None and self._active_kind == kind:
+            return self._active
+        if self._active is not None:
+            self._active.close()
+            self._active = None
+            self._active_kind = ""
+        self._active = cls(self.bus, *self._callbacks)
+        self._active_kind = kind
+        return self._active
+
+    def assign(self, shortcut):
+        _mods, _key, modifier_only = parse_shortcut(shortcut)
+        if modifier_only or not self.portal_available:
+            if self.evdev_available:
+                backend = self._switch("evdev", EvdevShortcut)
+                self.shortcut = backend.assign(shortcut)
+                return self.shortcut
+            if modifier_only:
+                raise ValueError("Modifier-only shortcuts on this Wayland desktop need input-group access, or choose a modifier with a regular/function key.")
+            raise ValueError("This Wayland desktop does not expose the Global Shortcuts portal.")
+        backend = self._switch("portal", PortalShortcut)
+        self.shortcut = backend.assign(shortcut)
+        return self.shortcut
+
+    def close(self):
+        if self._active is not None:
+            self._active.close()
+            self._active = None
+            self._active_kind = ""
+
+
+def shortcut_backend_name(shortcuts=None):
+    if shortcuts is not None and getattr(shortcuts, "backend_name", ""):
+        return shortcuts.backend_name
+    if KDE:
+        return "KDE Global Shortcuts"
+    if not WAYLAND:
+        return "X11 Global Hotkey"
+    return "Desktop Portal"
+
+
+class _X11FocusTracker:
+    """Query the active X11 window ID and WM_CLASS without external tools."""
+
+    def __init__(self):
+        self.x11 = _load_x11()
+        self.display = self.x11.XOpenDisplay(None)
+        if not self.display:
+            raise OSError("Could not open X11 display for focus tracking.")
+        self.root = self.x11.XDefaultRootWindow(self.display)
+        self.lock = threading.Lock()
+        self.atom_active = self.x11.XInternAtom(self.display, b"_NET_ACTIVE_WINDOW", 0)
+        self.atom_wm_class = self.x11.XInternAtom(self.display, b"WM_CLASS", 0)
+        self.atom_wm_pid = self.x11.XInternAtom(self.display, b"_NET_WM_PID", 0)
+        self._noop_handler = _X11_ERROR_HANDLER(lambda _d, _e: 0)
+
+    def _get_prop(self, window, atom, max_words=64):
+        actual_type = ctypes.c_ulong(0)
+        actual_format = ctypes.c_int(0)
+        nitems = ctypes.c_ulong(0)
+        bytes_after = ctypes.c_ulong(0)
+        prop_ptr = ctypes.c_void_p(0)
+        status = self.x11.XGetWindowProperty(
+            self.display, window, atom, 0, max_words, 0, 0,
+            ctypes.byref(actual_type), ctypes.byref(actual_format),
+            ctypes.byref(nitems), ctypes.byref(bytes_after), ctypes.byref(prop_ptr),
+        )
+        if status != 0 or not prop_ptr.value or nitems.value == 0:
+            if prop_ptr.value:
+                self.x11.XFree(prop_ptr)
+            return None, 0
+        try:
+            fmt = actual_format.value
+            count = nitems.value
+            if fmt == 32:
+                values = ctypes.cast(prop_ptr, ctypes.POINTER(ctypes.c_ulong))
+                return [int(values[i]) for i in range(count)], 32
+            if fmt == 8:
+                return ctypes.string_at(prop_ptr.value, count), 8
+            return None, fmt
+        finally:
+            self.x11.XFree(prop_ptr)
+
+    def active_window(self):
+        with self.lock:
+            if not self.display:
+                return ("", "")
+            prev = self.x11.XSetErrorHandler(self._noop_handler)
+            try:
+                vals, fmt = self._get_prop(self.root, self.atom_active, 2)
+                if fmt != 32 or not vals or not vals[0]:
+                    return ("", "")
+                wid = vals[0]
+                pids, pfmt = self._get_prop(wid, self.atom_wm_pid, 2)
+                if pfmt == 32 and pids and pids[0] == os.getpid():
+                    return ("", "")
+                raw_cls, cfmt = self._get_prop(wid, self.atom_wm_class, 64)
+                app_class = ""
+                if cfmt == 8 and raw_cls:
+                    parts = [p.decode("utf-8", errors="replace") for p in raw_cls.split(b"\x00") if p]
+                    app_class = parts[-1] if parts else ""
+                return (f"x11:{wid}", app_class)
+            finally:
+                self.x11.XSetErrorHandler(prev)
+
+    def close(self):
+        with self.lock:
+            if self.display:
+                self.x11.XCloseDisplay(self.display)
+                self.display = None
+
+
+def _hyprland_active_window():
+    try:
+        res = subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True, text=True, timeout=0.4)
+        if res.returncode != 0 or not res.stdout.strip():
+            return ("", "")
+        data = json.loads(res.stdout)
+        if not isinstance(data, dict) or not data.get("address") or data.get("pid") == os.getpid():
+            return ("", "")
+        return (f"hypr:{data['address']}", str(data.get("class") or data.get("initialClass") or ""))
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ("", "")
+
+
+def _sway_find_focused(node):
+    if not isinstance(node, dict):
+        return None
+    if node.get("focused") and node.get("type") in ("con", "floating_con"):
+        return node
+    for key in ("nodes", "floating_nodes"):
+        for child in node.get(key) or ():
+            found = _sway_find_focused(child)
+            if found is not None:
+                return found
+    return None
+
+
+def _sway_active_window():
+    try:
+        res = subprocess.run(["swaymsg", "-t", "get_tree"], capture_output=True, text=True, timeout=0.4)
+        if res.returncode != 0 or not res.stdout.strip():
+            return ("", "")
+        node = _sway_find_focused(json.loads(res.stdout))
+        if not node or node.get("pid") == os.getpid():
+            return ("", "")
+        props = node.get("window_properties") or {}
+        app_class = str(node.get("app_id") or props.get("class") or props.get("instance") or "")
+        return (f"sway:{node.get('id', '')}", app_class)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return ("", "")
+
+
 class FocusService(dbus.service.Object):
     def __init__(self, bus):
         self.bus = bus
         self.name = dbus.service.BusName(APP_ID + ".Focus", bus=bus, do_not_queue=True)
         super().__init__(self.name, "/io/github/revoice/Revoice/Focus")
-        self.window = ("", "")
+        self._window = ("", "")
         self.locked = False
+        self.editable = None  # True = text field, False = confirmed non-text, None = unknown
         self.scripting = None
-        self.lock_match = None
+        self.lock_matches = []
+        self.a11y_listener = None
+        self._editable_roles = ()
+        self._editable_state = None
+        self._x11_focus = None
+        self._wm_query = None
+        self.tracks_focus = False
+        self._init_a11y()
+        self._init_screensaver()
         if KDE:
-            screensaver = "org.freedesktop.ScreenSaver"
-            self.lock_match = bus.add_signal_receiver(
-                self._lock_changed, signal_name="ActiveChanged", dbus_interface=screensaver,
-                bus_name=screensaver, path="/ScreenSaver",
-            )
-            try:
-                self.locked = bool(bus.call_blocking(screensaver, "/ScreenSaver", screensaver,
-                                                     "GetActive", "", (), timeout=.5))
-            except dbus.DBusException:
-                pass
+            self.tracks_focus = True
             scripting = dbus.Interface(bus.get_object(KWIN, "/Scripting"), "org.kde.kwin.Scripting")
             try:
                 scripting.unloadScript("revoice-focus")
@@ -382,22 +1437,137 @@ class FocusService(dbus.service.Object):
                     self.scripting = scripting
             except dbus.DBusException:
                 pass
+        elif not WAYLAND:
+            try:
+                self._x11_focus = _X11FocusTracker()
+                self._wm_query = self._x11_focus.active_window
+                self.tracks_focus = True
+            except OSError:
+                self.tracks_focus = False
+        elif os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") and shutil.which("hyprctl"):
+            self._wm_query = _hyprland_active_window
+            self.tracks_focus = True
+        elif os.environ.get("SWAYSOCK") and shutil.which("swaymsg"):
+            self._wm_query = _sway_active_window
+            self.tracks_focus = True
+
+    def _init_screensaver(self):
+        for service, path in (
+            ("org.freedesktop.ScreenSaver", "/ScreenSaver"),
+            ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver"),
+            ("org.xfce.ScreenSaver", "/"),
+            ("org.cinnamon.ScreenSaver", "/org/cinnamon/ScreenSaver"),
+        ):
+            try:
+                match = self.bus.add_signal_receiver(
+                    self._lock_changed, signal_name="ActiveChanged",
+                    dbus_interface=service, bus_name=service, path=path,
+                )
+                self.lock_matches.append(match)
+            except dbus.DBusException:
+                continue
+            try:
+                active = self.bus.call_blocking(service, path, service, "GetActive", "", (), timeout=.3)
+                self.locked = bool(active)
+                break
+            except dbus.DBusException:
+                continue
+
+    @property
+    def window(self):
+        query = getattr(self, "_wm_query", None)
+        if query is not None:
+            current = query()
+            if current[0] != self._window[0]:
+                self.editable = False if not current[0] else None
+            self._window = current
+        return self._window
+
+    @window.setter
+    def window(self, value):
+        self._window = value
+
+    def _init_a11y(self):
+        try:
+            import gi
+            gi.require_version("Atspi", "2.0")
+            from gi.repository import Atspi
+            self._editable_roles = frozenset({
+                Atspi.Role.ENTRY,
+                Atspi.Role.TEXT,
+                Atspi.Role.PASSWORD_TEXT,
+                Atspi.Role.TERMINAL,
+                Atspi.Role.SPIN_BUTTON,
+                Atspi.Role.COMBO_BOX,
+                Atspi.Role.DOCUMENT_TEXT,
+                Atspi.Role.DOCUMENT_EMAIL,
+                Atspi.Role.AUTOCOMPLETE,
+            })
+            self._editable_state = Atspi.StateType.EDITABLE
+            listener = Atspi.EventListener.new(self._on_a11y_focus)
+            if listener.register("object:state-changed:focused"):
+                self.a11y_listener = listener
+        except Exception:
+            self.a11y_listener = None
+
+    def _on_a11y_focus(self, event):
+        try:
+            if not event or not event.detail1 or event.source is None:
+                return
+            source = event.source
+            app = source.get_application()
+            if app is not None and app.get_process_id() == os.getpid():
+                return
+            role = source.get_role()
+            states = source.get_state_set()
+            is_editable = (
+                role in self._editable_roles
+                or (states is not None and self._editable_state is not None and states.contains(self._editable_state))
+            )
+            self.editable = bool(is_editable)
+        except Exception:
+            pass
+
+    def has_text_target(self):
+        """Return False when we can confirm no editable text box is focused."""
+        token, app_class = self.window
+        if KDE or getattr(self, "tracks_focus", False):
+            if not token:
+                return False
+            if TERMINAL.search(app_class or ""):
+                return True
+        if self.editable is False:
+            return False
+        return True
 
     @dbus.service.method(APP_ID + ".Focus", in_signature="ss", out_signature="")
     def Changed(self, token, app_class):
-        self.window = (str(token), str(app_class))
+        new_token, new_class = str(token), str(app_class)
+        if new_token != self._window[0]:
+            self.editable = False if not new_token else None
+        self._window = (new_token, new_class)
 
     def _lock_changed(self, locked):
         self.locked = bool(locked)
 
     def close(self):
-        if self.lock_match:
-            self.lock_match.remove()
+        if self.a11y_listener:
+            try:
+                self.a11y_listener.deregister("object:state-changed:focused")
+            except Exception:
+                pass
+            self.a11y_listener = None
+        for match in getattr(self, "lock_matches", ()):
+            match.remove()
+        self.lock_matches = []
         if self.scripting:
             try:
                 self.scripting.unloadScript("revoice-focus")
             except dbus.DBusException:
                 pass
+        if self._x11_focus:
+            self._x11_focus.close()
+            self._x11_focus = None
         self.remove_from_connection()
 
 
@@ -407,18 +1577,33 @@ def session_bus():
 
 
 def sources():
-    try:
-        result = subprocess.run(["pactl", "list", "short", "sources"], capture_output=True,
-                                text=True, check=True, timeout=2)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    rows = []
-    for line in result.stdout.splitlines():
-        fields = line.split("\t")
-        if len(fields) >= 2 and not fields[1].endswith(".monitor"):
-            name = fields[1].removeprefix("alsa_input.").split(".")[-1]
-            rows.append((fields[1], name.replace("__", " · ").replace("_", " ").removesuffix(" · source")))
-    return rows
+    if shutil.which("pactl"):
+        try:
+            result = subprocess.run(["pactl", "list", "short", "sources"], capture_output=True,
+                                    text=True, check=True, timeout=2)
+            rows = []
+            for line in result.stdout.splitlines():
+                fields = line.split("\t")
+                if len(fields) >= 2 and not fields[1].endswith(".monitor"):
+                    name = fields[1].removeprefix("alsa_input.").split(".")[-1]
+                    rows.append((fields[1], name.replace("__", " · ").replace("_", " ").removesuffix(" · source")))
+            if rows:
+                return rows
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if shutil.which("arecord"):
+        try:
+            result = subprocess.run(["arecord", "-l"], capture_output=True, text=True, check=True, timeout=2)
+            rows = []
+            for line in result.stdout.splitlines():
+                match = re.match(r"^card\s+(\d+):\s+\S+\s+\[([^\]]+)\],\s+device\s+(\d+):\s+([^\[]+)", line)
+                if match:
+                    card, card_name, dev, dev_name = match.groups()
+                    rows.append((f"alsa:plughw:{card},{dev}", f"{card_name.strip()} · {dev_name.strip()}"))
+            return rows
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return []
 
 
 class ClipboardError(Exception):
@@ -429,11 +1614,266 @@ class ClipboardChanged(ClipboardError):
     pass
 
 
+class _XTestKeyboard:
+    """Send Ctrl+V / Ctrl+Shift+V on X11 via libXtst (zero permissions needed)."""
+
+    def __init__(self):
+        self.x11 = _load_x11()
+        self.xtst = _load_xtst()
+        self.display = self.x11.XOpenDisplay(None)
+        if not self.display:
+            raise OSError("Could not open X11 display for paste injection.")
+        self.ctrl = int(self.x11.XKeysymToKeycode(self.display, self.x11.XStringToKeysym(b"Control_L")))
+        self.shift = int(self.x11.XKeysymToKeycode(self.display, self.x11.XStringToKeysym(b"Shift_L")))
+        self.v = int(self.x11.XKeysymToKeycode(self.display, self.x11.XStringToKeysym(b"v")))
+        if not (self.ctrl and self.v):
+            self.close()
+            raise OSError("Could not map Ctrl+V keycodes on X11.")
+
+    def send_paste(self, terminal):
+        keys = [self.ctrl]
+        if terminal and self.shift:
+            keys.append(self.shift)
+        keys.append(self.v)
+        try:
+            for code in keys:
+                self.xtst.XTestFakeKeyEvent(self.display, code, 1, 0)
+            self.x11.XFlush(self.display)
+            time.sleep(.025)
+        finally:
+            for code in reversed(keys):
+                self.xtst.XTestFakeKeyEvent(self.display, code, 0, 0)
+            self.x11.XFlush(self.display)
+
+    def close(self):
+        if self.display:
+            self.x11.XCloseDisplay(self.display)
+            self.display = None
+
+
+class _PortalRemoteDesktopKeyboard:
+    """Send paste keystrokes on Wayland via org.freedesktop.portal.RemoteDesktop (no /dev/uinput needed)."""
+
+    PORTAL = "org.freedesktop.portal.Desktop"
+    PATH = "/org/freedesktop/portal/desktop"
+    IFACE = "org.freedesktop.portal.RemoteDesktop"
+    KEYSYM_CTRL_L = 0xFFE3
+    KEYSYM_SHIFT_L = 0xFFE1
+    KEYSYM_V = 0x0076
+
+    def __init__(self, bus):
+        self.bus = bus
+        self.session = None
+        self._start_session()
+
+    def _run_on_main(self, fn, timeout=15.0):
+        if threading.current_thread() is threading.main_thread():
+            return fn()
+        done = threading.Event()
+        box = {}
+
+        def wrapper():
+            try:
+                box["value"] = fn()
+            except BaseException as error:
+                box["error"] = error
+            finally:
+                done.set()
+            return False
+
+        GLib.idle_add(wrapper)
+        if not done.wait(timeout):
+            raise OSError("Timed out waiting for RemoteDesktop portal.")
+        if "error" in box:
+            raise box["error"]
+        return box.get("value")
+
+    def _portal_call(self, method, args, options, timeout=15.0):
+        done = threading.Event()
+        outcome = {}
+
+        def start():
+            token = "revoice" + uuid.uuid4().hex
+            sender = self.bus.get_unique_name().lstrip(":").replace(".", "_")
+            req_path = f"/org/freedesktop/portal/desktop/request/{sender}/{token}"
+            opts = dict(options)
+            opts["handle_token"] = token
+            match = None
+
+            def on_response(code, results):
+                if match is not None:
+                    match.remove()
+                outcome["code"] = int(code)
+                outcome["results"] = results
+                done.set()
+
+            match = self.bus.add_signal_receiver(
+                on_response, signal_name="Response", path=req_path,
+                dbus_interface="org.freedesktop.portal.Request", bus_name=self.PORTAL,
+            )
+            try:
+                portal = dbus.Interface(self.bus.get_object(self.PORTAL, self.PATH), self.IFACE)
+                getattr(portal, method)(*args, dbus.Dictionary(opts, signature="sv"))
+            except dbus.DBusException as error:
+                match.remove()
+                outcome["error"] = error
+                done.set()
+            return False
+
+        GLib.idle_add(start)
+        if not done.wait(timeout):
+            raise OSError("RemoteDesktop portal timed out.")
+        if "error" in outcome:
+            raise OSError(str(outcome["error"]))
+        if outcome.get("code", 1) != 0:
+            raise OSError("RemoteDesktop permission was declined.")
+        return outcome.get("results", {})
+
+    def _read_restore_token(self):
+        try:
+            return REMOTE_DESKTOP_TOKEN.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    def _save_restore_token(self, token):
+        if not token:
+            return
+        try:
+            REMOTE_DESKTOP_TOKEN.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(REMOTE_DESKTOP_TOKEN, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(str(token))
+        except OSError:
+            pass
+
+    def _start_session(self):
+        created = self._portal_call("CreateSession", [], {"session_handle_token": "revoice" + uuid.uuid4().hex}, timeout=3.0)
+        session = dbus.ObjectPath(created["session_handle"])
+        try:
+            select_opts = {"types": dbus.UInt32(1), "persist_mode": dbus.UInt32(2)}
+            saved = self._read_restore_token()
+            if saved:
+                select_opts["restore_token"] = saved
+            self._portal_call("SelectDevices", [session], select_opts, timeout=3.0)
+            started = self._portal_call("Start", [session, ""], {}, timeout=20.0)
+            token = started.get("restore_token")
+            if token:
+                self._save_restore_token(str(token))
+            self.session = session
+        except BaseException:
+            self._close_path(session)
+            raise
+
+    def send_paste(self, terminal):
+        keys = [self.KEYSYM_CTRL_L]
+        if terminal:
+            keys.append(self.KEYSYM_SHIFT_L)
+        keys.append(self.KEYSYM_V)
+
+        def press():
+            portal = dbus.Interface(self.bus.get_object(self.PORTAL, self.PATH), self.IFACE)
+            empty = dbus.Dictionary({}, signature="sv")
+            for sym in keys:
+                portal.NotifyKeyboardKeysym(self.session, empty, dbus.Int32(sym), dbus.UInt32(1))
+
+        def release():
+            portal = dbus.Interface(self.bus.get_object(self.PORTAL, self.PATH), self.IFACE)
+            empty = dbus.Dictionary({}, signature="sv")
+            for sym in reversed(keys):
+                portal.NotifyKeyboardKeysym(self.session, empty, dbus.Int32(sym), dbus.UInt32(0))
+
+        self._run_on_main(press, timeout=2.0)
+        try:
+            time.sleep(.025)
+        finally:
+            self._run_on_main(release, timeout=2.0)
+
+    def _close_path(self, path):
+        def do_close():
+            try:
+                self.bus.get_object(self.PORTAL, path).Close(dbus_interface="org.freedesktop.portal.Session")
+            except dbus.DBusException:
+                pass
+        try:
+            self._run_on_main(do_close, timeout=1.0)
+        except OSError:
+            pass
+
+    def close(self):
+        if self.session:
+            session, self.session = self.session, None
+            self._close_path(session)
+
+
+class _CliPasteKeyboard:
+    """Fallback paste injector using wtype, xdotool, or ydotool when available."""
+
+    def __init__(self, tool):
+        self.tool = tool
+
+    def send_paste(self, terminal):
+        if self.tool == "wtype":
+            cmd = ["wtype", "-M", "ctrl", "-M", "shift", "-k", "v", "-m", "shift", "-m", "ctrl"] if terminal else [
+                "wtype", "-M", "ctrl", "-k", "v", "-m", "ctrl"
+            ]
+        elif self.tool == "xdotool":
+            cmd = ["xdotool", "key", "--clearmodifiers", "ctrl+shift+v" if terminal else "ctrl+v"]
+        else:  # ydotool
+            cmd = ["ydotool", "key", "29:1", "42:1", "47:1", "47:0", "42:0", "29:0"] if terminal else [
+                "ydotool", "key", "29:1", "47:1", "47:0", "29:0"
+            ]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=True)
+
+    def close(self):
+        pass
+
+
+def _gtk_clipboard_call(fn, timeout=1.5):
+    from gi.repository import Gtk
+
+    def run():
+        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+        return fn(clipboard)
+
+    if threading.current_thread() is threading.main_thread():
+        return run()
+    done = threading.Event()
+    box = {}
+
+    def wrapper():
+        try:
+            box["value"] = run()
+        except BaseException as error:
+            box["error"] = error
+        finally:
+            done.set()
+        return False
+
+    GLib.idle_add(wrapper)
+    if not done.wait(timeout):
+        raise ClipboardError("The desktop clipboard timed out.")
+    if "error" in box:
+        raise box["error"]
+    return box.get("value")
+
+
+def _wayland_data_control_supported():
+    if not WAYLAND_CLIPBOARD.is_file():
+        return False
+    try:
+        subprocess.run([str(WAYLAND_CLIPBOARD), "--list-types"],
+                       capture_output=True, timeout=1, check=True)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 class Paste:
     def __init__(self, focus, modifiers_down=lambda: False):
         self.focus = focus
         self.modifiers_down = modifiers_down
         self.keyboard = None
+        self._data_control = None
         self.lock = threading.Lock()
 
     @property
@@ -441,10 +1881,13 @@ class Paste:
         return self.lock.locked()
 
     def check_target(self, original, allowed):
-        if not allowed() or self.focus.locked or original[0] != self.focus.window[0]:
+        if not allowed() or self.focus.locked:
             raise ClipboardError("Focus changed. The transcript is available to copy.")
-        if not KDE or not original[0]:
-            raise ClipboardError("Revoice couldn’t verify the focused window. The transcript is available to copy.")
+        if getattr(self.focus, "tracks_focus", True):
+            if original[0] != self.focus.window[0]:
+                raise ClipboardError("Focus changed. The transcript is available to copy.")
+            if not original[0]:
+                raise ClipboardError("Revoice couldn’t verify the focused window. The transcript is available to copy.")
 
     def wait_for_release(self, original, allowed):
         deadline = time.monotonic() + 4
@@ -458,6 +1901,9 @@ class Paste:
     def wait_for_target(self, original, allowed):
         # A compositor can briefly report another surface while the HUD maps.
         # Only continue if the same window actually regains focus.
+        if not getattr(self.focus, "tracks_focus", True):
+            self.check_target(original, allowed)
+            return
         deadline = time.monotonic() + .3
         while (original[0] and original[0] != self.focus.window[0]
                and allowed() and not self.focus.locked and time.monotonic() < deadline):
@@ -465,16 +1911,43 @@ class Paste:
         self.check_target(original, allowed)
 
     def prepare_keyboard(self):
-        if not self.keyboard:
+        if self.keyboard:
+            return
+        if not WAYLAND:
+            try:
+                self.keyboard = _XTestKeyboard()
+                return
+            except OSError:
+                pass
+            if shutil.which("xdotool"):
+                self.keyboard = _CliPasteKeyboard("xdotool")
+                return
+        if UInput is not None and ecodes is not None:
             keys = [ecodes.KEY_LEFTCTRL, ecodes.KEY_LEFTSHIFT, ecodes.KEY_V]
             try:
                 self.keyboard = UInput({ecodes.EV_KEY: keys}, name="Revoice Paste")
-            except (OSError, UInputError) as error:
-                raise ClipboardError("Paste needs access to /dev/uinput. The transcript is available to copy.") from error
-            self.wait_for_keyboard()
+                self.wait_for_keyboard()
+                return
+            except (OSError, UInputError):
+                pass
+        if WAYLAND:
+            if not KDE and shutil.which("wtype"):
+                self.keyboard = _CliPasteKeyboard("wtype")
+                return
+            if shutil.which("ydotool"):
+                self.keyboard = _CliPasteKeyboard("ydotool")
+                return
+            bus = getattr(self.focus, "bus", None)
+            if bus is not None:
+                try:
+                    self.keyboard = _PortalRemoteDesktopKeyboard(bus)
+                    return
+                except OSError:
+                    pass
+        raise ClipboardError("Automatic paste needs XTest, wtype, or desktop input access. Transcript copied to clipboard.")
 
     def wait_for_keyboard(self):
-        device = self.keyboard.device
+        device = getattr(self.keyboard, "device", None)
         if KDE and WAYLAND and device:
             device_name = Path(device.path).name
             deadline = time.monotonic() + 1.5
@@ -500,6 +1973,9 @@ class Paste:
             self.keyboard = None
 
     def send_keys(self, terminal):
+        if hasattr(self.keyboard, "send_paste"):
+            self.keyboard.send_paste(terminal)
+            return
         keys = [ecodes.KEY_LEFTCTRL]
         if terminal:
             keys.append(ecodes.KEY_LEFTSHIFT)
@@ -524,7 +2000,14 @@ class Paste:
             try:
                 self.wait_for_target(original, allowed)
                 self.wait_for_release(original, allowed)
-                self.prepare_keyboard()
+                try:
+                    self.prepare_keyboard()
+                except ClipboardError as error:
+                    try:
+                        copy_text(text)
+                    except (ClipboardError, OSError, subprocess.SubprocessError):
+                        pass
+                    raise error
                 terminal = paste_key == "terminal" or (paste_key == "auto" and TERMINAL.search(original[1]))
                 if WAYLAND:
                     self.wayland(text, terminal, original, allowed)
@@ -539,9 +2022,12 @@ class Paste:
         threading.Thread(target=work, daemon=True).start()
 
     def wayland(self, text, terminal, original, allowed):
+        if self._data_control is None:
+            self._data_control = _wayland_data_control_supported()
+        if not self._data_control:
+            self._wayland_fallback(text, terminal, original, allowed)
+            return
         helper = WAYLAND_CLIPBOARD
-        if not helper.is_file():
-            raise ClipboardError("Wayland clipboard support needs the built Revoice helper.")
         marker = MARKER + uuid.uuid4().hex
         encoded = text.encode("utf-8")
         temp = [(mime, encoded) for mime in TEXT_MIMES[:3]] + [(marker, b""), ("x-kde-passwordManagerHint", b"secret")]
@@ -590,31 +2076,96 @@ class Paste:
                     current.terminate()
                 current.wait(timeout=2)
 
-    def x11(self, text, terminal, original, allowed):
-        formats = subprocess.run(["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"], capture_output=True, timeout=1)
-        mime_names = formats.stdout.decode(errors="replace").splitlines()
-        if any(name not in (*TEXT_MIMES, "TARGETS", "TIMESTAMP", "MULTIPLE", "COMPOUND_TEXT")
-               for name in mime_names):
-            raise ClipboardError("The clipboard contains richer data. Copy the transcript manually.")
-        previous = subprocess.run(["xclip", "-selection", "clipboard", "-o", "-t", "UTF8_STRING"], capture_output=True, timeout=1)
-        process = subprocess.Popen(["xclip", "-selection", "clipboard", "-quiet"],
-                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        process.stdin.write(text.encode("utf-8"))
-        process.stdin.close()
-        time.sleep(0.07)
-        try:
+    def _wayland_fallback(self, text, terminal, original, allowed):
+        """Clipboard paste fallback for Wayland compositors without ext-data-control-v1 (e.g. GNOME)."""
+        encoded = text.encode("utf-8")
+        previous = None
+        if shutil.which("wl-paste") and shutil.which("wl-copy"):
+            types_res = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=1)
+            mimes = types_res.stdout.decode(errors="replace").splitlines() if types_res.returncode == 0 else []
+            if any(m.startswith("image/") or m == "text/uri-list" for m in mimes):
+                raise ClipboardError("The clipboard contains an image or file. Copy the transcript manually.")
+            prev_res = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, timeout=1)
+            if prev_res.returncode == 0:
+                previous = prev_res.stdout
+            subprocess.run(["wl-copy"], input=encoded, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=1.5, check=True)
+            time.sleep(0.08)
             self.wait_for_release(original, allowed)
             self.send_keys(terminal)
             time.sleep(clipboard_grace(original[1]))
-            clip = subprocess.run(["xclip", "-selection", "clipboard", "-o"],
-                                  capture_output=True, timeout=1)
-            if clip.stdout == text.encode("utf-8") and previous.returncode == 0:
-                subprocess.run(["xclip", "-selection", "clipboard"], input=previous.stdout,
+            if previous is not None:
+                cur_res = subprocess.run(["wl-paste", "--no-newline"], capture_output=True, timeout=1)
+                if cur_res.returncode == 0 and cur_res.stdout == encoded:
+                    subprocess.run(["wl-copy"], input=previous, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=1.5)
+            return
+
+        previous_text = _gtk_clipboard_call(lambda cb: cb.wait_for_text())
+        _gtk_clipboard_call(lambda cb: (cb.set_text(text, -1), cb.store()))
+        time.sleep(0.08)
+        self.wait_for_release(original, allowed)
+        self.send_keys(terminal)
+        time.sleep(clipboard_grace(original[1]))
+        if previous_text is not None:
+            current_text = _gtk_clipboard_call(lambda cb: cb.wait_for_text())
+            if current_text == text:
+                _gtk_clipboard_call(lambda cb: (cb.set_text(previous_text, -1), cb.store()))
+
+    def x11(self, text, terminal, original, allowed):
+        encoded = text.encode("utf-8")
+        if shutil.which("xclip"):
+            formats = subprocess.run(["xclip", "-selection", "clipboard", "-o", "-t", "TARGETS"],
+                                     capture_output=True, timeout=1)
+            mime_names = formats.stdout.decode(errors="replace").splitlines() if formats.returncode == 0 else []
+            if any(name.startswith("image/") or name == "text/uri-list" for name in mime_names):
+                raise ClipboardError("The clipboard contains an image or file. Copy the transcript manually.")
+            previous = subprocess.run(["xclip", "-selection", "clipboard", "-o", "-t", "UTF8_STRING"],
+                                      capture_output=True, timeout=1)
+            process = subprocess.Popen(["xclip", "-selection", "clipboard", "-quiet"],
+                                       stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            process.stdin.write(encoded)
+            process.stdin.close()
+            time.sleep(0.07)
+            try:
+                self.wait_for_release(original, allowed)
+                self.send_keys(terminal)
+                time.sleep(clipboard_grace(original[1]))
+                clip = subprocess.run(["xclip", "-selection", "clipboard", "-o"],
+                                      capture_output=True, timeout=1)
+                if clip.returncode == 0 and clip.stdout == encoded and previous.returncode == 0:
+                    subprocess.run(["xclip", "-selection", "clipboard"], input=previous.stdout,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(timeout=1)
+            return
+
+        if shutil.which("xsel"):
+            previous = subprocess.run(["xsel", "--clipboard", "--output"], capture_output=True, timeout=1)
+            subprocess.run(["xsel", "--clipboard", "--input"], input=encoded,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1, check=True)
+            time.sleep(0.07)
+            self.wait_for_release(original, allowed)
+            self.send_keys(terminal)
+            time.sleep(clipboard_grace(original[1]))
+            clip = subprocess.run(["xsel", "--clipboard", "--output"], capture_output=True, timeout=1)
+            if clip.returncode == 0 and clip.stdout == encoded and previous.returncode == 0:
+                subprocess.run(["xsel", "--clipboard", "--input"], input=previous.stdout,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1)
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                process.wait(timeout=1)
+            return
+
+        previous_text = _gtk_clipboard_call(lambda cb: cb.wait_for_text())
+        _gtk_clipboard_call(lambda cb: (cb.set_text(text, -1), cb.store()))
+        time.sleep(0.07)
+        self.wait_for_release(original, allowed)
+        self.send_keys(terminal)
+        time.sleep(clipboard_grace(original[1]))
+        if previous_text is not None:
+            current_text = _gtk_clipboard_call(lambda cb: cb.wait_for_text())
+            if current_text == text:
+                _gtk_clipboard_call(lambda cb: (cb.set_text(previous_text, -1), cb.store()))
 
 
 def wayland_types():
@@ -693,17 +2244,27 @@ def offer_status(process):
 
 def copy_text(text):
     if WAYLAND:
-        if KDE and WAYLAND_CLIPBOARD.is_file():
+        if WAYLAND_CLIPBOARD.is_file():
             encoded = text.encode("utf-8")
             try:
                 offer(WAYLAND_CLIPBOARD, [(mime, encoded) for mime in TEXT_MIMES[:3]])
                 return
             except ClipboardError:
                 pass
-        subprocess.run(["wl-copy"], input=text.encode("utf-8"), stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=2, check=True)
+        if shutil.which("wl-copy"):
+            subprocess.run(["wl-copy"], input=text.encode("utf-8"), stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=2, check=True)
+            return
+        _gtk_clipboard_call(lambda cb: (cb.set_text(text, -1), cb.store()))
     else:
-        from gi.repository import Gtk
-        clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
-        clipboard.set_text(text, -1)
-        clipboard.store()
+        try:
+            _gtk_clipboard_call(lambda cb: (cb.set_text(text, -1), cb.store()))
+        except Exception:
+            if shutil.which("xclip"):
+                subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode("utf-8"),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=True)
+            elif shutil.which("xsel"):
+                subprocess.run(["xsel", "--clipboard", "--input"], input=text.encode("utf-8"),
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2, check=True)
+            else:
+                raise

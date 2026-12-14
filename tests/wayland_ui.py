@@ -190,10 +190,13 @@ class DesktopTest(revoice.App):
         wait_for(lambda: self.window.home.loaded, "The Reflow home view did not load")
         self.window.sidebar_toggle.clicked()
         assert self.window.sidebar_collapsed
-        assert all(not item.get_visible() for item in self.window.sidebar_labels)
+        wait_for(lambda: not self.window.sidebar_animating and all(not item.get_visible() for item in self.window.sidebar_labels),
+                 "Sidebar did not finish collapsing")
         self.capture(self.window, "overview-collapsed")
         self.window.sidebar_toggle.clicked()
-        assert all(item.get_visible() for item in self.window.sidebar_labels)
+        assert not self.window.sidebar_collapsed
+        wait_for(lambda: not self.window.sidebar_animating and all(item.get_visible() for item in self.window.sidebar_labels),
+                 "Sidebar did not finish expanding")
         self.window.toggle_maximize()
         wait_for(self.window.is_maximized, "The title bar did not maximize the window")
         self.window.toggle_maximize()

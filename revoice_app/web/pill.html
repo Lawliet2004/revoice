@@ -1,39 +1,49 @@
 <body class="overlay">
   <div class="hud hud-dark hud-standalone" data-interactive data-style="waveform"
        data-shape="pill" data-phase="listen" data-size="compact" data-live="false"
-       data-paper="false" data-waveform="ink" role="status" id="pill" aria-label="Listening">
+       data-paper="false" data-surface="charcoal" data-waveform="bars" role="status" id="pill" aria-label="Listening">
     <div class="pill-top">
+      <span class="pill-phase-label" id="phase-label">Listening</span>
       <div class="pill-motion" aria-hidden="true">
         <span class="motion motion-bars"></span>
-        <svg class="motion motion-ribbon" viewBox="0 0 120 24" preserveAspectRatio="xMidYMid meet">
-          <path fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
+        <svg class="motion motion-ribbon" viewBox="0 0 120 28" preserveAspectRatio="none">
+          <path class="ribbon-echo" fill="none" stroke="currentColor" stroke-opacity="0.24"
+                stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          <path class="ribbon-main" fill="none" stroke="currentColor"
+                stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
-        <svg class="motion motion-ink" viewBox="0 0 120 24" preserveAspectRatio="xMidYMid meet">
-          <path fill="currentColor"/>
+        <svg class="motion motion-ink" viewBox="0 0 120 28" preserveAspectRatio="none">
+          <path class="ink-glow" fill="none" stroke="currentColor" stroke-opacity="0.26"
+                stroke-width="3.0" stroke-linecap="round" stroke-linejoin="round"/>
+          <path class="ink-main" fill="none" stroke="currentColor"
+                stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
         </svg>
         <span class="motion motion-dots"></span>
       </div>
+      <button class="hud-control hud-stop" title="Cancel dictation" aria-label="Cancel dictation">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
+             stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
     </div>
     <p class="pill-text" hidden></p>
-    <button class="hud-control hud-stop" title="Cancel dictation" aria-label="Cancel dictation">
-      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
-           stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
-    </button>
   </div>
 <script>
-const WEIGHTS = [0.35, 0.65, 1, 0.8, 0.55, 0.35, 0.15];
+const WEIGHTS = [0.28, 0.56, 0.86, 1, 0.78, 0.96, 0.68, 0.44, 0.24];
 const pill = document.querySelector('#pill');
+const phaseLabel = document.querySelector('#phase-label');
 const bars = document.querySelector('.motion-bars');
 const dots = document.querySelector('.motion-dots');
-const ribbon = document.querySelector('.motion-ribbon path');
-const ink = document.querySelector('.motion-ink path');
+const ribbonMain = document.querySelector('.motion-ribbon .ribbon-main');
+const ribbonEcho = document.querySelector('.motion-ribbon .ribbon-echo');
+const inkMain = document.querySelector('.motion-ink .ink-main');
+const inkGlow = document.querySelector('.motion-ink .ink-glow');
 const transcript = document.querySelector('.pill-text');
 const cancel = document.querySelector('.hud-stop');
 const send = action => window.webkit.messageHandlers.revoice.postMessage(JSON.stringify({action}));
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
 const state = {
-  listening: true, handsFree: false, level: 0, reducedMotion: false,
-  waveform: 'ink', live: false, text: '', paper: false, pillSize: 'compact',
+  listening: false, active: false, handsFree: false, level: 0, reducedMotion: false,
+  waveform: 'bars', live: false, text: '', paper: false, surface: 'charcoal', pillSize: 'compact',
 };
 
 WEIGHTS.forEach((weight, index) => {
@@ -42,7 +52,7 @@ WEIGHTS.forEach((weight, index) => {
   bar.dataset.index = index;
   bars.append(bar);
 });
-for (let index = 0; index < 11; index += 1) {
+for (let index = 0; index < 9; index += 1) {
   const dot = document.createElement('i');
   dot.dataset.index = index;
   dots.append(dot);
@@ -54,79 +64,122 @@ function reduced() {
     || matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
-function ribbonPath(amplitude, phase) {
-  const magnitude = 1.6 + 8 * amplitude;
+function wavePath(amplitude, phase, freq, offset = 0) {
+  const maxAmp = amplitude <= 0.01 ? 0 : (1.8 + 9.4 * amplitude);
   let path = '';
-  for (let step = 0; step <= 32; step += 1) {
-    const x = (step / 32) * 120;
-    const y = 12 + Math.sin(phase + step * 0.42) * magnitude;
+  const steps = 36;
+  for (let step = 0; step <= steps; step += 1) {
+    const t = step / steps;
+    const envelope = Math.sin(Math.PI * t) ** 1.15;
+    const x = t * 120;
+    const y = 14 + Math.sin(phase + t * Math.PI * 2 * freq + offset) * maxAmp * envelope;
     path += `${step ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)} `;
   }
   return path;
 }
 
-function inkPath(amplitude, phase) {
-  const points = [];
-  const steps = 28;
-  const travel = reduced() ? 0.55 : (phase / 7) % 1;
-  for (let step = 0; step <= steps; step += 1) {
-    const t = step / steps;
-    const taper = Math.sin(Math.PI * t) ** 0.45;
-    const swell = Math.exp(-(((t - travel) * 5.5) ** 2));
-    const body = 1.15 + amplitude * 1.35;
-    const half = body * (0.28 + 0.72 * taper) + swell * (0.7 + amplitude * 0.8);
-    points.push({
-      x: t * 120,
-      y: 12 + Math.sin(phase * 0.45 + t * 2.4) * (0.35 + amplitude * 1.1),
-      half,
-    });
-  }
-  let path = '';
-  points.forEach((point, index) => {
-    path += `${index ? 'L' : 'M'}${point.x.toFixed(2)} ${(point.y - point.half).toFixed(2)} `;
-  });
-  for (let index = points.length - 1; index >= 0; index -= 1) {
-    path += `L${points[index].x.toFixed(2)} ${(points[index].y + points[index].half).toFixed(2)} `;
-  }
-  return `${path}Z`;
-}
-
-let phase = 2.2;
+let phase = 1.6;
 let shown = null;
 let frame = 0;
+let lastTime = 0;
+let displayAmp = 0;
+const barHeights = WEIGHTS.map(() => 3.5);
+const barOpacities = WEIGHTS.map(() => 1);
 
-function paint() {
-  const amplitude = state.listening
-    ? clamp((Number.isFinite(state.level) ? state.level : 0) * 4, 0, 1)
-    : 0.42;
+function paint(dt = 0) {
+  const rawLevel = Number.isFinite(state.level) ? state.level : 0;
+  const processing = state.active && !state.listening;
+  const targetAmp = state.listening
+    ? clamp(0.12 + rawLevel * 3.8, 0.12, 1)
+    : processing
+      ? 0.34
+      : 0;
+  const snap = !state.active || reduced();
+  if (snap) {
+    displayAmp = targetAmp;
+  } else if (dt > 0) {
+    const ampAlpha = 1 - Math.exp(-dt * (processing ? 8 : 16));
+    displayAmp += (targetAmp - displayAmp) * ampAlpha;
+  }
+  const p = reduced() ? 1.4 : phase;
+
   if (state.waveform === 'bars') {
+    const maxH = state.pillSize === 'large' ? 28 : state.pillSize === 'regular' ? 22 : 16;
+    const procMax = 3.5 + (maxH - 3.5) * 0.68;
+    const lerpAlpha = dt > 0 ? 1 - Math.exp(-dt * (processing ? 10 : 18)) : 0;
     [...bars.children].forEach((bar, index) => {
-      const flutter = reduced() ? 1 : 0.84 + 0.16 * Math.sin(phase * 1.7 + index * 0.65);
-      bar.style.height = `${3 + 17 * WEIGHTS[index] * amplitude * flutter}px`;
+      let targetH = 3.5;
+      let targetO = 1;
+      if (state.listening) {
+        const flutter = reduced() ? 1 : 0.72 + 0.28 * Math.sin(p * 1.9 + index * 0.78);
+        targetH = 3.5 + (maxH - 3.5) * WEIGHTS[index] * targetAmp * flutter;
+      } else if (processing) {
+        const wave = reduced() ? 0.55 : 0.5 + 0.5 * Math.sin(p * 1.35 - index * 0.65);
+        const shaped = 0.22 + 0.78 * (wave * wave);
+        const envelope = 0.42 + 0.58 * WEIGHTS[index];
+        targetH = 3.5 + (procMax - 3.5) * envelope * shaped;
+        targetO = reduced() ? 0.72 : 0.44 + 0.56 * wave;
+      }
+      if (snap) {
+        barHeights[index] = targetH;
+        barOpacities[index] = targetO;
+      } else if (lerpAlpha > 0) {
+        barHeights[index] += (targetH - barHeights[index]) * lerpAlpha;
+        barOpacities[index] += (targetO - barOpacities[index]) * lerpAlpha;
+      }
+      bar.style.height = `${barHeights[index].toFixed(1)}px`;
+      bar.style.opacity = barOpacities[index].toFixed(2);
     });
   } else if (state.waveform === 'ribbon') {
-    ribbon.setAttribute('d', ribbonPath(amplitude, reduced() ? 1.2 : phase));
+    ribbonMain.setAttribute('d', wavePath(displayAmp, p, 2.2, 0));
+    ribbonEcho.setAttribute('d', wavePath(displayAmp * 0.72, p * 0.85, 1.8, 1.3));
   } else if (state.waveform === 'dots') {
+    const spread = state.pillSize === 'large' ? 11 : state.pillSize === 'regular' ? 8.5 : 6;
     [...dots.children].forEach((dot, index) => {
-      const offset = Math.sin((reduced() ? 0.8 : phase) + index * 0.55) * (3 + 10 * amplitude);
-      dot.style.transform = `translateY(${offset.toFixed(2)}px)`;
+      if (!state.active) {
+        dot.style.transform = 'translateY(0px) scale(0.85)';
+        dot.style.opacity = '0.5';
+        return;
+      }
+      const t = index / (dots.children.length - 1);
+      const env = Math.sin(Math.PI * t) ** 0.75;
+      if (processing) {
+        const wave = reduced() ? 0.55 : 0.5 + 0.5 * Math.sin(p * 1.35 - index * 0.65);
+        const offset = reduced() ? 0 : Math.sin(p * 1.35 - index * 0.65) * (1.4 + spread * 0.42) * env;
+        const scale = 0.8 + 0.28 * wave * env;
+        dot.style.transform = `translateY(${offset.toFixed(2)}px) scale(${scale.toFixed(2)})`;
+        dot.style.opacity = (0.42 + 0.58 * wave).toFixed(2);
+        return;
+      }
+      const offset = Math.sin(p * 1.3 + index * 0.68) * (1.8 + spread * displayAmp) * env;
+      const scale = 0.82 + 0.38 * displayAmp * env;
+      dot.style.transform = `translateY(${offset.toFixed(2)}px) scale(${scale.toFixed(2)})`;
+      dot.style.opacity = (0.48 + 0.52 * env).toFixed(2);
     });
   } else {
-    ink.setAttribute('d', inkPath(amplitude, reduced() ? 2.4 : phase));
+    inkMain.setAttribute('d', wavePath(displayAmp, p * 1.15, 1.75, 0));
+    inkGlow.setAttribute('d', wavePath(displayAmp * 0.88, p * 0.92, 1.5, 0.9));
   }
 }
 
 function stopLoop() {
   if (frame) cancelAnimationFrame(frame);
   frame = 0;
+  lastTime = 0;
 }
 
 function startLoop() {
   if (frame) return;
-  const tick = () => {
+  lastTime = performance.now();
+  const tick = now => {
     frame = requestAnimationFrame(tick);
-    if (!reduced()) phase += 0.055;
-    paint();
+    const dt = clamp((now - lastTime) / 1000, 0, 0.05);
+    lastTime = now;
+    if (!reduced()) {
+      const speed = state.listening ? 4.2 : 3.2;
+      phase += dt * speed;
+    }
+    paint(dt);
   };
   frame = requestAnimationFrame(tick);
 }
@@ -148,33 +201,39 @@ function showText() {
 
 window.renderState = ({
   listening = false, handsFree = false, level = 0, reducedMotion = false,
-  waveform = 'ink', live = false, text = '', paper = false, active = false,
-  accent = '#79501b', ink: inkColor = '#29231e', sheet = '#fffdf2', pillSize = 'compact',
+  waveform = 'bars', live = false, text = '', paper = false, surface = '', active = false,
+  accent = '#1d1d1f', ink: inkColor = '#1d1d1f', sheet = '#ffffff', pillSize = 'compact',
 } = {}) => {
   state.listening = !!listening;
   state.active = active === undefined ? !!listening : !!active;
   state.handsFree = !!handsFree;
   state.level = Number.isFinite(level) ? level : 0;
   state.reducedMotion = !!reducedMotion;
-  state.waveform = ['bars', 'ribbon', 'ink', 'dots'].includes(waveform) ? waveform : 'ink';
+  state.waveform = ['bars', 'ribbon', 'ink', 'dots'].includes(waveform) ? waveform : 'bars';
   state.live = !!live;
   state.text = typeof text === 'string' ? text : '';
-  state.paper = !!paper;
+  const resolvedSurface = ['charcoal', 'obsidian', 'paper', 'tinted', 'frosted'].includes(surface)
+    ? surface
+    : (paper ? 'paper' : 'charcoal');
+  state.surface = resolvedSurface;
+  state.paper = resolvedSurface === 'paper';
   state.pillSize = ['compact', 'regular', 'large'].includes(pillSize) ? pillSize : 'compact';
   pill.dataset.phase = state.listening ? 'listen' : 'transcribe';
   pill.dataset.waveform = state.waveform;
   pill.dataset.live = state.live ? 'true' : 'false';
   pill.dataset.paper = state.paper ? 'true' : 'false';
+  pill.dataset.surface = state.surface;
   pill.dataset.size = state.pillSize;
-  pill.style.setProperty('--pill-accent', accent || '#79501b');
-  pill.style.setProperty('--pill-ink', inkColor || '#29231e');
-  pill.style.setProperty('--pill-sheet', sheet || '#fffdf2');
+  pill.style.setProperty('--pill-accent', accent || '#1d1d1f');
+  pill.style.setProperty('--pill-ink', inkColor || '#1d1d1f');
+  pill.style.setProperty('--pill-sheet', sheet || '#ffffff');
+  phaseLabel.textContent = state.handsFree ? 'Hands-free' : state.listening ? 'Listening' : 'Finishing…';
   pill.setAttribute('aria-label', state.handsFree ? 'Hands-free recording' : state.listening ? 'Listening' : 'Finishing dictation');
-  cancel.hidden = !state.listening;
+  cancel.hidden = !state.active;
   document.documentElement.classList.toggle('reduce-motion', reduced());
   showText();
   paint();
-  if (state.active) startLoop();
+  if (state.active && !reduced()) startLoop();
   else stopLoop();
 };
 paint();

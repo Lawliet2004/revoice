@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 APP_ID = "io.github.revoice.Revoice"
+VERSION = "0.2.0"
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "revoice"
 DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "revoice"
 SETTINGS = CONFIG / "settings.json"
@@ -25,9 +26,11 @@ DEFAULTS = {
     "shortcut": "Ctrl+Super", "hold": True, "provider": "codex", "codex_auth": "", "claude_auth": "",
     "auto_paste": True, "paste_key": "auto",
     "device": "", "language": "", "save_history": True,
-    "tone": "warm", "accent": "copper", "text_size": "regular", "corners": "soft",
-    "waveform": "ink", "pill_size": "compact", "live_pill": False, "pill_surface": "charcoal",
-    "density": "regular", "reading_face": "book",
+    "tone": "snow", "accent": "violet", "text_size": "regular", "corners": "soft",
+    "waveform": "bars", "pill_size": "compact", "live_pill": False, "pill_surface": "charcoal",
+    "pill_position": "bottom", "border_style": "subtle",
+    "dictionary": {},
+    "density": "regular", "reading_face": "sans",
 }
 
 
@@ -68,15 +71,27 @@ class Store:
                 value = saved.get(key)
                 if type(value) is type(default) and (not isinstance(value, str) or valid_text(value)):
                     self.settings[key] = value
+        self.settings["dictionary"] = {
+            source.strip(): target.strip()
+            for source, target in self.settings["dictionary"].items()
+            if valid_text(source) and valid_text(target) and source.strip() and target.strip()
+            and len(source) <= 100 and len(target) <= 100
+        }
+        from .appearance import (
+            ACCENTS, BORDER_STYLES, CORNERS, DENSITIES, PILL_POSITIONS, PILL_SIZES, PILL_SURFACES,
+            READING_FACES, TEXT_SIZES, TONES, WAVEFORMS,
+        )
         for key, choices in (
             ("provider", PROVIDERS), ("paste_key", ("auto", "regular", "terminal")),
-            ("tone", ("warm", "neutral", "cool")), ("accent", ("copper", "ink", "sea", "forest", "plum")),
-            ("text_size", ("compact", "regular", "large")), ("corners", ("sharp", "soft", "round")),
-            ("waveform", ("bars", "ribbon", "ink", "dots")),
-            ("pill_size", ("compact", "regular", "large")),
-            ("pill_surface", ("charcoal", "paper")),
-            ("density", ("compact", "regular", "roomy")),
-            ("reading_face", ("book", "sans", "mono")),
+            ("tone", TONES), ("accent", ACCENTS),
+            ("text_size", TEXT_SIZES), ("corners", CORNERS),
+            ("waveform", WAVEFORMS),
+            ("pill_size", PILL_SIZES),
+            ("pill_surface", PILL_SURFACES),
+            ("pill_position", PILL_POSITIONS),
+            ("border_style", BORDER_STYLES),
+            ("density", DENSITIES),
+            ("reading_face", READING_FACES),
         ):
             if self.settings[key] not in choices:
                 self.settings[key] = DEFAULTS[key]
@@ -107,12 +122,13 @@ class Store:
         self.settings[key] = value
         write_json(self.settings_path, self.settings)
 
-    def add(self, text, duration):
+    def add(self, text, duration, now=None):
         if not self.settings["save_history"]:
             return
+        now = now or datetime.now()
         self.history = retain_history([{
-            "text": text, "duration": duration, "at": datetime.now().isoformat(timespec="seconds"),
-        }, *self.history])
+            "text": text, "duration": duration, "at": now.isoformat(timespec="seconds"),
+        }, *self.history], now)
         write_json(self.history_path, self.history)
 
     def prune(self, now=None):

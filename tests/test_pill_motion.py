@@ -28,3 +28,16 @@ class PillMotionTests(unittest.TestCase):
         self.assertIn('data-size="large"', css)
         self.assertIn('data-paper="true"', css)
         self.assertIn("reduce-motion", css)
+        self.assertNotIn("pill-dot", html)
+        self.assertNotIn(".pill-dot", css)
+        home_html = (WEB / "home.html").read_text(encoding="utf-8")
+        self.assertNotIn("<select", home_html)
+        self.assertIn("language-menu", home_html)
+
+    def test_pill_keeps_animating_while_processing(self):
+        html = (WEB / "pill.html").read_text(encoding="utf-8")
+        css = (WEB / "pill.css").read_text(encoding="utf-8")
+        self.assertIn("const processing = state.active && !state.listening;", html)
+        self.assertIn("if (state.active && !reduced()) startLoop();", html)
+        self.assertNotIn("if (state.listening && state.active) startLoop();", html)
+        self.assertNotIn("opacity: 0.44;", css)

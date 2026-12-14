@@ -40,6 +40,6 @@ jobs:
       - name: Run Python unit tests
         run: |
           /usr/bin/python3 -m compileall -q revoice_app tests windows
-          /usr/bin/python3 -m unittest discover -s tests -v
+          xvfb-run -a /usr/bin/python3 -m unittest discover -s tests -v
       - name: Test the Windows dashboard with synthetic audio
         run: PYTHONPATH=. xvfb-run -a /usr/bin/python3 tests/windows_smoke.py

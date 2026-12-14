@@ -13,15 +13,21 @@ Testing covered the launcher, shortcut, and synthetic audio under Wine. Physical
 
 ## Start dictating on Linux
 
-1. Open **Revoice** and choose **Connect Codex → Use existing Codex sign-in**. You can also open a dedicated login via **Sign in with Codex**, or choose a different Codex profile. Revoice reads the selected sign-in when you dictate and stores only its path.
+1. Open **Revoice** and choose **Connect a speech provider → Use existing**. You can also open a dedicated login via **Sign in with Codex**, or choose a different Codex profile. Revoice reads the selected sign-in when you dictate and stores only its path.
 2. Click the text field where you want your words to appear.
 3. Hold **Ctrl+Super** while you speak, then release to transcribe and paste. **Super** is the Windows key.
 4. For hands-free dictation, press the shortcut twice within half a second. You can also keep **Ctrl** held and tap **Super** twice. Tap the combination again and release the keys to paste.
-5. Use **Settings → Change shortcut** to choose **Shift+Super** or another combination. Turn off **Hold and double-press** for tap-to-start, tap-to-stop behavior.
+5. Use **Settings → Dictation → Change shortcut** to choose **Shift+Super** or another combination. Turn off **Hold and double-press** for tap-to-start, tap-to-stop behavior.
 
 The floating waveform appears during desktop dictation and disappears when dictation finishes or is cancelled. Click the waveform to stop recording or use **×** to cancel. **Start recording** in the dashboard records inside Revoice and makes a transcript you can copy.
 
 Automatic paste requires a verified target window. When the target changes or Revoice can’t verify it, the transcript stays available for copying. Paste uses **Ctrl+V**, or **Ctrl+Shift+V** in recognized terminals. You can override that in Settings. Revoice checks for clipboard changes before publishing the transcript and before restoring the previous clipboard. For Qt image offers with many equivalent encodings, it restores the image as PNG. If an offer is too large to snapshot safely, the transcript stays available to copy. KDE identifies changes between windows. Within the same window, paste goes to the field currently at the cursor.
+
+## Correct and reuse transcripts
+
+- **Dictionary** applies your own spelling rules to new transcripts before saving, copying or pasting. For example, replace “re voice” with “Revoice”. Rules match whole phrases regardless of capitalization. They stay in local settings until you remove them, even when you clear the library.
+- **Clean up** removes common English fillers such as “um” and “uh” and tidies spacing in the editor. Use **Undo** on Linux or **Ctrl+Z** on Windows to restore the original. Changes in the editor leave saved transcripts untouched.
+- On Linux, choose a microphone and spoken language above the recorder. Reopen text from **Recent** or search the **Library**. Use **Ctrl+Enter** in the editor to copy.
 
 ## Speech providers
 
@@ -40,7 +46,7 @@ The launcher uses the system Python with GTK bindings. On Debian 12 or Ubuntu 24
 ```sh
 sudo apt install build-essential pkg-config libwayland-dev libwayland-bin
 ./build.sh --package
-sudo apt install ./dist/revoice_0.1.0_$(dpkg --print-architecture).deb
+sudo apt install ./dist/revoice_0.2.0_$(dpkg --print-architecture).deb
 ```
 
 Installing the package also installs the runtime dependencies, including `python3-gi-cairo`. For a source checkout, install the runtime packages listed in [build.sh](build.sh) before running `./revoice`. Install `libsecret-tools` if you use the OpenAI API with a desktop keyring. Use `revoice --background` for a tray launch, or `revoice --quit` to quit a running instance.
@@ -65,7 +71,7 @@ See [the contribution guide](CONTRIBUTING.md) for test commands and bug reports.
 
 ## References
 
-The local UI reuses Reflow’s manuscript and waveform markup and CSS for the features Revoice supports. [Reflow design](https://github.com/Lawliet2004/reflow/blob/main/DESIGN.md) · [Reflow CSS](https://github.com/Lawliet2004/reflow/blob/main/src/styles/globals.css) · [Reflow gesture](https://github.com/Lawliet2004/reflow/blob/main/src-tauri/src/hotkey/gesture.rs).
+The local UI uses styles and waveform markup adapted from Reflow. [Reflow design](https://github.com/Lawliet2004/reflow/blob/main/DESIGN.md) · [Reflow CSS](https://github.com/Lawliet2004/reflow/blob/main/src/styles/globals.css) · [Reflow gesture](https://github.com/Lawliet2004/reflow/blob/main/src-tauri/src/hotkey/gesture.rs).
 
 The Wayland modifier helper uses KDE's key-state protocol. [KDE keystate](https://github.com/KDE/plasma-wayland-protocols/blob/master/src/protocols/keystate.xml).
 

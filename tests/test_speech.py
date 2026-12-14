@@ -198,12 +198,191 @@ class ContinuousDictationTests(unittest.TestCase):
 
     def test_codex_later_connection_failure_preserves_completed_session(self):
         recording, events = self.recording("codex")
+        calls = 0
+
+        def connect_side_effect(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return DictationSocket("Completed session.")
+            raise OSError()
+
         with patch.object(speech, "SEGMENT_BYTES", speech.CHUNK), patch.object(
-            speech, "connect", side_effect=[DictationSocket("Completed session."), OSError()],
-        ):
+            speech, "RETRY_BACKOFF", (0,),
+        ), patch.object(speech, "connect", side_effect=connect_side_effect):
             recording.transcribe()
         self.assertEqual(events[0][0], "error")
         self.assertEqual(events[0][2:], ("Completed session.", .2))
+        self.assertEqual(calls, 1 + speech.MAX_SESSION_RETRIES + 1)
+
+    def test_codex_recovers_from_close_timeout_and_replays_unfinalized_audio(self):
+        class HangingCloseSocket(DictationSocket):
+            def send(self, message):
+                event = json.loads(message)
+                if event["type"] == "session.close":
+                    return
+                super().send(message)
+
+        first_socket = HangingCloseSocket("Lost on timeout")
+        second_socket = DictationSocket("Recovered segment.")
+        third_socket = DictationSocket("Next segment.")
+        with patch.object(speech, "SEGMENT_BYTES", 2 * speech.CHUNK), patch.object(
+            speech, "CLOSE_TIMEOUT_SECONDS", 0.01,
+        ), patch.object(speech, "RETRY_BACKOFF", (0,)), patch.object(
+            speech, "connect", side_effect=[first_socket, second_socket, third_socket],
+        ):
+            text = speech.codex_dictate(audio_queue(*self.chunks[:3]), "test", "", self.cancelled, lambda _: None)
+        self.assertEqual(text, "Recovered segment. Next segment.")
+        self.assertEqual(first_socket.chunks, self.chunks[:2])
+        self.assertEqual(second_socket.chunks, self.chunks[:2])
+        self.assertEqual(third_socket.chunks, self.chunks[2:3])
+
+    def test_codex_recovers_mid_session_keeping_finalized_and_replaying_only_unfinalized(self):
+        class DropAfterFirstUtterance(DictationSocket):
+            def send(self, message):
+                event = json.loads(message)
+                if event["type"] == "audio.append":
+                    super().send(message)
+                    if len(self.chunks) == 1:
+                        self.events.append({"type": "transcript.final", "utterance_id": "u1", "text": "First sentence."})
+                    elif len(self.chunks) == 2:
+                        raise OSError("connection dropped")
+                else:
+                    super().send(message)
+
+        first_socket = DropAfterFirstUtterance("")
+        second_socket = DictationSocket("Second sentence.")
+        with patch.object(speech, "RETRY_BACKOFF", (0,)), patch.object(
+            speech, "connect", side_effect=[first_socket, second_socket],
+        ):
+            text = speech.codex_dictate(audio_queue(*self.chunks[:3]), "test", "", self.cancelled, lambda _: None)
+        self.assertEqual(text, "First sentence. Second sentence.")
+        self.assertEqual(second_socket.chunks, self.chunks[1:3])
+
+    def test_codex_close_timeout_after_all_text_finalized_finishes_cleanly(self):
+        class TimeoutAfterFinalSocket(DictationSocket):
+            def send(self, message):
+                event = json.loads(message)
+                if event["type"] == "session.close":
+                    self.events.append({"type": "transcript.final", "utterance_id": "1", "text": self.transcript})
+                    return
+                super().send(message)
+
+        with patch.object(speech, "CLOSE_TIMEOUT_SECONDS", 0.01), patch.object(
+            speech, "RETRY_BACKOFF", (0,),
+        ), patch.object(speech, "connect", return_value=TimeoutAfterFinalSocket("All done.")) as connect:
+            text = speech.codex_dictate(audio_queue(*self.chunks[:2]), "test", "", self.cancelled, lambda _: None)
+        self.assertEqual(text, "All done.")
+        connect.assert_called_once()
+
+    def test_codex_stops_immediately_on_auth_error(self):
+        class AuthFailSocket(DictationSocket):
+            def send(self, message):
+                event = json.loads(message)
+                if event["type"] == "session.start":
+                    self.events.append({"type": "session.error", "error": {"code": "unauthorized"}})
+
+        with patch.object(speech, "RETRY_BACKOFF", (0,)), patch.object(
+            speech, "connect", return_value=AuthFailSocket(""),
+        ) as connect:
+            with self.assertRaises(speech.SpeechError) as caught:
+                speech.codex_dictate(audio_queue(*self.chunks[:2]), "test", "", self.cancelled, lambda _: None)
+        self.assertIn("expired or was declined", str(caught.exception))
+        connect.assert_called_once()
+
+    def test_codex_refreshes_token_between_rotations(self):
+        sockets = [DictationSocket("Part 1."), DictationSocket("Part 2.")]
+        tokens = iter(["refreshed-token"])
+        with patch.object(speech, "SEGMENT_BYTES", 2 * speech.CHUNK), patch.object(
+            speech, "connect", side_effect=sockets,
+        ) as connect:
+            text = speech.codex_dictate(
+                audio_queue(*self.chunks[:3]), "initial-token", "", self.cancelled, lambda _: None,
+                refresh_token=lambda: next(tokens),
+            )
+        self.assertEqual(text, "Part 1. Part 2.")
+        self.assertIn("openai-bearer.initial-token", connect.call_args_list[0].kwargs["subprotocols"])
+        self.assertIn("openai-bearer.refreshed-token", connect.call_args_list[1].kwargs["subprotocols"])
+
+    def test_claude_recovers_from_transient_drop_and_replays_unfinalized_audio(self):
+        class DroppingClaudeSocket(ClaudeSocket):
+            def __init__(self):
+                super().__init__([])
+                self.pcm_count = 0
+
+            def send(self, message):
+                super().send(message)
+                if isinstance(message, bytes):
+                    self.pcm_count += 1
+                    if self.pcm_count == 1:
+                        self.events.append(json.dumps({"type": "TranscriptText", "data": "Part one"}))
+                        self.events.append(json.dumps({"type": "TranscriptEndpoint"}))
+                    elif self.pcm_count == 2:
+                        raise OSError("dropped")
+
+        first = DroppingClaudeSocket()
+        second = ClaudeSocket([
+            {"type": "TranscriptText", "data": "part two"},
+            {"type": "TranscriptEndpoint"},
+        ])
+        with patch.object(speech, "CLAUDE_QUIET", 0), patch.object(
+            speech, "RETRY_BACKOFF", (0,),
+        ), patch.object(speech, "connect", side_effect=[first, second]):
+            text = speech.claude_dictate(audio_queue(*self.chunks[:3]), "token", "en", self.cancelled, lambda _: None)
+        self.assertEqual(text, "Part one part two")
+        replayed_pcm = [item for item in second.sent if isinstance(item, bytes)]
+        self.assertEqual(replayed_pcm, self.chunks[1:3])
+
+    def test_audio_capture_candidates_falls_back_from_pipewire_to_pulse_and_alsa(self):
+        with patch.object(speech.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}" if name in ("parec", "arecord") else None):
+            candidates = speech.audio_capture_candidates()
+        self.assertEqual([name for name, _ in candidates], ["parec", "arecord"])
+
+        with patch.object(speech.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"), \
+             patch.object(speech, "_pipewire_running", return_value=True):
+            candidates_pw = speech.audio_capture_candidates("mic-1")
+        self.assertEqual([name for name, _ in candidates_pw], ["pw-record", "parec", "arecord"])
+        self.assertIn("--target=mic-1", candidates_pw[0][1])
+        self.assertIn("--device=mic-1", candidates_pw[1][1])
+
+        with patch.object(speech.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"):
+            candidates_alsa = speech.audio_capture_candidates("alsa:plughw:0,0")
+        self.assertEqual([name for name, _ in candidates_alsa], ["arecord"])
+        self.assertIn("plughw:0,0", candidates_alsa[0][1])
+
+    def test_recording_switches_to_fallback_backend_if_first_exits_empty(self):
+        class FakeProc:
+            def __init__(self, data):
+                self.stdout = io.BytesIO(data)
+                self._done = False
+
+            def poll(self):
+                return 0 if self._done else None
+
+            def terminate(self):
+                self._done = True
+
+            def wait(self, timeout=None):
+                self._done = True
+                return 0
+
+        events = []
+        rec = speech.Recording({"provider": "codex", "language": "", "device": ""}, "test", lambda *e: events.append(e))
+        first = FakeProc(b"")
+        second = FakeProc(self.chunks[0])
+        rec._candidates = [("parec", ["parec"])]
+        rec.process = first
+
+        def fake_spawn(args):
+            rec.process = second
+            rec.stopping.set()
+            return second
+
+        with patch.object(rec, "_spawn", side_effect=fake_spawn):
+            rec.capture()
+        # First backend failed cleanly with 0 bytes -> switched to second without error
+        self.assertIsNone(rec.capture_error)
+        self.assertFalse(any(e[0] == "error" for e in events))
 
     def recording(self, provider):
         events = []
