@@ -1,11 +1,13 @@
 """Optional text-only editing through OpenAI-compatible chat completions."""
 
+import http.client
 import json
 import os
+import ssl
 import subprocess
-import urllib.error
+import threading
+import time
 import urllib.parse
-import urllib.request
 
 from .config import APP_ID, DEFAULTS, valid_text
 
@@ -29,6 +31,137 @@ Use hyphen bullets for shopping lists and similar items, numbered lines for task
 and short paragraphs for changes of topic. Keep ordinary messages conversational.
 Do not add an introduction, explanation or closing remark."""
 _SESSION_KEYS = {}
+_KEY_CACHE = {}
+_KEY_LOCK = threading.Lock()
+_POOL = {}
+_POOL_LOCK = threading.Lock()
+_SSL_CONTEXT = ssl.create_default_context()
+POOL_IDLE_SECONDS = 55.0
+
+
+def clear_cache():
+    with _KEY_LOCK:
+        _KEY_CACHE.clear()
+
+
+def close_connections():
+    with _POOL_LOCK:
+        items = list(_POOL.values())
+        _POOL.clear()
+    for conn, _used in items:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def _checkout_connection(key, timeout):
+    now = time.monotonic()
+    with _POOL_LOCK:
+        entry = _POOL.pop(key, None)
+    if entry is not None:
+        conn, used = entry
+        if now - used <= POOL_IDLE_SECONDS and conn.sock is not None:
+            conn.timeout = timeout
+            try:
+                conn.sock.settimeout(timeout)
+            except OSError:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            else:
+                return conn, True
+        else:
+            try:
+                conn.close()
+            except OSError:
+                pass
+    hostname, port = key
+    return http.client.HTTPSConnection(hostname, port, timeout=timeout, context=_SSL_CONTEXT), False
+
+
+def _checkin_connection(key, conn):
+    now = time.monotonic()
+    with _POOL_LOCK:
+        previous = _POOL.get(key)
+        _POOL[key] = (conn, now)
+    if previous is not None and previous[0] is not conn:
+        try:
+            previous[0].close()
+        except OSError:
+            pass
+
+
+def _post_json(url, payload, headers, timeout=20):
+    parsed = urllib.parse.urlsplit(url)
+    key = (parsed.hostname, parsed.port or 443)
+    path = parsed.path or "/"
+    request_headers = {
+        **headers,
+        "Connection": "keep-alive",
+        "Content-Length": str(len(payload)),
+    }
+    conn, reused = _checkout_connection(key, timeout)
+    for attempt_index in range(2):
+        try:
+            conn.request("POST", path, body=payload, headers=request_headers)
+            response = conn.getresponse()
+            raw = response.read(4_000_000)
+            status = response.status
+            close_conn = (
+                response.will_close
+                or response.getheader("Connection", "").lower() == "close"
+                or len(raw) >= 4_000_000
+            )
+            if close_conn:
+                conn.close()
+            else:
+                _checkin_connection(key, conn)
+            return status, raw
+        except (http.client.HTTPException, OSError):
+            try:
+                conn.close()
+            except OSError:
+                pass
+            if not reused or attempt_index == 1:
+                raise
+            conn = http.client.HTTPSConnection(key[0], key[1], timeout=timeout, context=_SSL_CONTEXT)
+            reused = False
+
+
+def warm(settings):
+    """Best-effort pre-warm of keyring credential and TLS socket while recording."""
+    try:
+        validate(settings)
+        base = endpoint(settings)
+    except ValueError:
+        return
+    try:
+        credential(settings)
+    except ValueError:
+        pass
+    parsed = urllib.parse.urlsplit(base)
+    key = (parsed.hostname, parsed.port or 443)
+    now = time.monotonic()
+    with _POOL_LOCK:
+        entry = _POOL.get(key)
+        if entry is not None and now - entry[1] <= POOL_IDLE_SECONDS and entry[0].sock is not None:
+            return
+    conn = http.client.HTTPSConnection(key[0], key[1], timeout=10, context=_SSL_CONTEXT)
+    try:
+        conn.connect()
+    except OSError:
+        try:
+            conn.close()
+        except OSError:
+            pass
+        return
+    _checkin_connection(key, conn)
+
+
+def warm_async(settings):
+    threading.Thread(target=warm, args=(settings.copy(),), name="revoice-polish-warm", daemon=True).start()
 
 
 def endpoint(settings):
@@ -59,6 +192,11 @@ def credential(settings, new_key=None):
         if new_key is not None:
             _SESSION_KEYS[base] = new_key
         return _SESSION_KEYS.get(base, "")
+    if new_key is None:
+        with _KEY_LOCK:
+            cached = _KEY_CACHE.get(base)
+        if cached:
+            return cached
     args = ["application", APP_ID, "polish-endpoint", base]
     if new_key is None:
         command = ["lookup"]
@@ -71,15 +209,18 @@ def credential(settings, new_key=None):
                                 text=True, timeout=5 if new_key is None else 30)
         if result.returncode and (new_key is not None or result.stderr):
             raise OSError
-        return result.stdout.strip()
+        value = result.stdout.strip()
+        with _KEY_LOCK:
+            if new_key is None:
+                if value:
+                    _KEY_CACHE[base] = value
+            elif new_key:
+                _KEY_CACHE[base] = new_key
+            else:
+                _KEY_CACHE.pop(base, None)
+        return value
     except (OSError, subprocess.SubprocessError):
         raise ValueError("Check that libsecret-tools is installed and your keyring is unlocked.") from None
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    # Never forward a transcript or bearer token to another endpoint.
-    def redirect_request(self, *args):
-        return None
 
 
 def edit(text, settings, key="", cancelled=None):
@@ -104,25 +245,24 @@ def edit(text, settings, key="", cancelled=None):
     }
     if settings["polish_effort"] != "auto":
         body["reasoning_effort"] = settings["polish_effort"]
-    request = urllib.request.Request(
-        endpoint(settings) + "/chat/completions", json.dumps(body).encode(),
-        {"Authorization": "Bearer " + key, "Content-Type": "application/json"},
-    )
+    payload = json.dumps(body).encode()
+    headers = {"Authorization": "Bearer " + key, "Content-Type": "application/json"}
     if cancelled and cancelled.is_set():
         return text
-    try:
-        with urllib.request.build_opener(NoRedirect).open(request, timeout=20) as response:
-            if cancelled and cancelled.is_set():
-                return text
-            choice = json.loads(response.read(4_000_000))["choices"][0]
+    # Never follow redirects: never forward a transcript or bearer token to another endpoint.
+    status, raw = _post_json(endpoint(settings) + "/chat/completions", payload, headers, timeout=20)
+    if cancelled and cancelled.is_set():
+        return text
+    if status >= 400:
+        raise ValueError(f"Provider returned HTTP {status}. Check the key, model, effort and quota.")
+    if 200 <= status < 300:
+        try:
+            choice = json.loads(raw)["choices"][0]
             content = choice["message"]["content"]
             if choice.get("finish_reason") == "stop" and valid_text(content) and content.strip():
                 return content.strip()
-    except urllib.error.HTTPError as error:
-        error.close()
-        raise ValueError(f"Provider returned HTTP {error.code}. Check the key, model, effort and quota.") from None
-    except (KeyError, IndexError, TypeError, ValueError, AttributeError):
-        pass
+        except (KeyError, IndexError, TypeError, ValueError, AttributeError):
+            pass
     raise ValueError("The provider returned an incomplete edit.")
 
 

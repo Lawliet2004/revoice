@@ -2033,7 +2033,7 @@ class Paste:
             time.sleep(.02)
         self.check_target(original, allowed)
 
-    def prepare_keyboard(self):
+    def prepare_keyboard(self, interactive=True):
         if self.keyboard:
             return
         if not WAYLAND:
@@ -2061,13 +2061,30 @@ class Paste:
                 self.keyboard = _CliPasteKeyboard("ydotool")
                 return
             bus = getattr(self.focus, "bus", None)
-            if bus is not None:
+            if bus is not None and (interactive or REMOTE_DESKTOP_TOKEN.is_file()):
                 try:
                     self.keyboard = _PortalRemoteDesktopKeyboard(bus)
                     return
                 except OSError:
                     pass
         raise ClipboardError("Automatic paste needs XTest, wtype, or desktop input access. Transcript copied to clipboard.")
+
+    def warm(self):
+        """Best-effort pre-warm of clipboard probe and non-interactive paste keyboard."""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            if WAYLAND and self._data_control is None:
+                self._data_control = _wayland_data_control_supported()
+            try:
+                self.prepare_keyboard(interactive=False)
+            except (ClipboardError, OSError):
+                pass
+        finally:
+            self.lock.release()
+
+    def warm_async(self):
+        threading.Thread(target=self.warm, name="revoice-paste-warm", daemon=True).start()
 
     def wait_for_keyboard(self):
         device = getattr(self.keyboard, "device", None)
@@ -2170,9 +2187,7 @@ class Paste:
 
         current = offer(helper, temp, before_publish=snapshot)
         try:
-            time.sleep(.08)
-            if marker not in wayland_types():
-                raise ClipboardError("The clipboard changed before paste. The transcript is available to copy.")
+            time.sleep(.02)
             self.wait_for_release(original, allowed)
             if current.poll() is not None:
                 raise ClipboardError("The clipboard changed before paste. The transcript is available to copy.")

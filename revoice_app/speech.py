@@ -214,6 +214,9 @@ class Recording:
         if self.confirmed or self.cancelled.is_set():
             return
         self.confirmed = True
+        if self.settings.get("polish_enabled"):
+            from .polish import warm_async
+            warm_async(self.settings)
         threading.Thread(target=self.transcribe, daemon=True).start()
 
     def capture(self):
@@ -576,6 +579,14 @@ def codex_session(audio, replay, pcm, token, language, cancelled, partial, final
                     chunk_seq += 1
             if cancelled.is_set():
                 raise Cancelled
+            final_text = current_finals()
+            if (finished and final_text and not active and not utterance_start
+                    and all(level(chunk) < SILENCE_PEAK_THRESHOLD for _seq, chunk in pending_audio)):
+                try:
+                    send("session.close")
+                except (OSError, WebSocketException):
+                    pass
+                return final_text, finished
             if bytes_since_flush:
                 send("audio.flush", reason="client")
             send("session.close")

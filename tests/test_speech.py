@@ -384,6 +384,46 @@ class ContinuousDictationTests(unittest.TestCase):
         self.assertIsNone(rec.capture_error)
         self.assertFalse(any(e[0] == "error" for e in events))
 
+    def test_codex_fast_finishes_when_already_finalized_and_trailing_audio_is_silent(self):
+        class AlreadyFinalizedSocket:
+            def __init__(self):
+                self.events = deque()
+                self.sent = []
+                self.received_after_close = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_failure):
+                pass
+
+            def send(self, message):
+                kind = json.loads(message)["type"]
+                self.sent.append(kind)
+                if kind == "session.start":
+                    self.events.append({"type": "session.started"})
+                elif kind == "audio.append" and self.sent.count("audio.append") == 1:
+                    self.events.append({"type": "transcript.final", "utterance_id": "1", "text": "Quick line."})
+
+            def recv(self, timeout):
+                if "session.close" in self.sent:
+                    self.received_after_close = True
+                if not self.events:
+                    raise TimeoutError
+                return json.dumps(self.events.popleft())
+
+        socket = AlreadyFinalizedSocket()
+        speech_chunk = b"\x00\x04" * (speech.CHUNK // 2)
+        silent_chunk = b"\x00\x00" * (speech.CHUNK // 2)
+        with patch.object(speech, "connect", return_value=socket):
+            text = speech.codex_dictate(
+                audio_queue(speech_chunk, silent_chunk), "test", "", self.cancelled, lambda _: None,
+            )
+        self.assertEqual(text, "Quick line.")
+        self.assertIn("session.close", socket.sent)
+        self.assertNotIn("audio.flush", socket.sent)
+        self.assertFalse(socket.received_after_close)
+
     def recording(self, provider):
         events = []
         recording = speech.Recording({"provider": provider, "language": ""}, "test", lambda *event: events.append(event))

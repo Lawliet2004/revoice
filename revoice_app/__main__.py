@@ -136,6 +136,7 @@ class App(Gtk.Application):
                     self.report_shortcut, self.shortcut_changed,
                 )
             self.paste = Paste(self.focus, lambda: bool(getattr(self.shortcuts, "modifier_mask", 0)))
+            self.paste.warm_async()
             self.register_shortcut()
         except (dbus.DBusException, OSError):
             self.shortcut_error = "The desktop shortcut service is unavailable."
@@ -502,19 +503,25 @@ class App(Gtk.Application):
             self.pill_text = text
             self.live_text = ""
             self.recording = None
-            self.keep_transcript(text, duration, original)
-            if (not self.paste_requested or not self.store.settings["auto_paste"]
-                    or self.focus_revision != getattr(self.focus, "revision", 0)):
-                self.complete(self.polish_note + "Transcript ready." + self.library_note())
-            elif not self.paste:
-                self.paste_complete(generation, "Automatic paste unavailable. Transcript ready to copy.")
-            else:
+            will_paste = (
+                self.paste_requested and self.store.settings["auto_paste"]
+                and self.focus_revision == getattr(self.focus, "revision", 0)
+                and self.paste is not None
+            )
+            if will_paste:
                 self.state = "processing"
-                self.update_pill()
                 self.paste.insert(text, self.original, self.store.settings["paste_key"],
                                   lambda error: self.paste_complete(generation, error),
                                   lambda: generation == self.generation and
                                   self.focus_revision == getattr(self.focus, "revision", 0))
+            self.keep_transcript(text, duration, original)
+            if will_paste:
+                self.update_pill()
+            elif (not self.paste_requested or not self.store.settings["auto_paste"]
+                    or self.focus_revision != getattr(self.focus, "revision", 0)):
+                self.complete(self.polish_note + "Transcript ready." + self.library_note())
+            else:
+                self.paste_complete(generation, "Automatic paste unavailable. Transcript ready to copy.")
         return False
 
     def clear_draft_timer(self):
@@ -625,6 +632,8 @@ class App(Gtk.Application):
             self.paste.close()
         if self.pill:
             self.pill.destroy()
+        from . import polish
+        polish.close_connections()
         Gtk.Application.do_shutdown(self)
 
 
