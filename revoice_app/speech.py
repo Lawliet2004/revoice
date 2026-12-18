@@ -45,6 +45,7 @@ KEEPALIVE_SECONDS = 8
 CLOSE_TIMEOUT_SECONDS = 30
 MAX_SESSION_RETRIES = 5
 RETRY_BACKOFF = (0.5, 1.0, 2.0, 4.0, 5.0)
+SILENCE_PEAK_THRESHOLD = 0.05
 
 
 def clean_transcript(text):
@@ -156,6 +157,9 @@ class Recording:
         self._candidates = []
         self.capture_error = None
         self.byte_count = 0
+        self.peak_level = 0.0
+        self._captured_chunks = 0
+        self._capture_done = threading.Event()
         self.confirmed = False
 
     def _spawn(self, args):
@@ -243,11 +247,16 @@ class Recording:
                                           else "Double-press your shortcut for longer recordings.")
                     break
                 self.byte_count += len(pcm)
+                lvl = level(pcm)
+                if lvl > self.peak_level:
+                    self.peak_level = lvl
+                self._captured_chunks += 1
                 self.audio.put(pcm)
-                self.emit("level", level(pcm))
+                self.emit("level", lvl)
         except OSError:
             self.capture_error = "The microphone stopped. Check your input in Settings."
         finally:
+            self._capture_done.set()
             if self.capture_error and not self.confirmed and not self.cancelled.is_set():
                 self.emit("error", self.capture_error)
             self.audio.put(None)
@@ -277,6 +286,16 @@ class Recording:
             completed = text
 
         try:
+            if self.cancelled.is_set():
+                raise Cancelled
+            if self.stopping.is_set() and self._captured_chunks > 0:
+                self._capture_done.wait(timeout=0.25)
+                if self.cancelled.is_set():
+                    raise Cancelled
+                if self.capture_error:
+                    raise SpeechError(self.capture_error)
+                if self.byte_count == 0 or self.peak_level < SILENCE_PEAK_THRESHOLD:
+                    raise SpeechError("No speech was detected.")
             provider = self.settings["provider"]
             args = (self.audio, self.credential, self.settings["language"], self.cancelled,
                     lambda text: self.emit("partial", text), finalized)
@@ -293,7 +312,16 @@ class Recording:
             if not result.strip():
                 raise SpeechError("No speech was detected.")
             text = apply_dictionary(result.strip(), self.settings.get("dictionary"))
-            self.emit("result", text, self.byte_count / BYTES_PER_SECOND)
+            duration = self.byte_count / BYTES_PER_SECOND
+            if self.settings.get("polish_enabled") and not self.cancelled.is_set() and any(ch.isalnum() for ch in text):
+                from .polish import attempt
+                self.emit("polishing")
+                edited, warning = attempt(text, self.settings, cancelled=self.cancelled)
+                if self.cancelled.is_set():
+                    raise Cancelled
+                self.emit("result", edited, duration, text, warning)
+            elif not self.cancelled.is_set():
+                self.emit("result", text, duration)
             return
         except Cancelled:
             return

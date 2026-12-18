@@ -1415,7 +1415,11 @@ class FocusService(dbus.service.Object):
         self.scripting = None
         self.lock_matches = []
         self.a11y_listener = None
+        self.revision = 0
+        self._last_real_window = ""
+        self._focus_identity = None
         self._editable_roles = ()
+        self._non_editable_roles = ()
         self._editable_state = None
         self._x11_focus = None
         self._wm_query = None
@@ -1423,7 +1427,6 @@ class FocusService(dbus.service.Object):
         self._init_a11y()
         self._init_screensaver()
         if KDE:
-            self.tracks_focus = True
             scripting = dbus.Interface(bus.get_object(KWIN, "/Scripting"), "org.kde.kwin.Scripting")
             try:
                 scripting.unloadScript("revoice-focus")
@@ -1435,6 +1438,7 @@ class FocusService(dbus.service.Object):
                     script = bus.get_object(KWIN, f"/Scripting/Script{script_id}")
                     script.run(dbus_interface="org.kde.kwin.Script")
                     self.scripting = scripting
+                    self.tracks_focus = True
             except dbus.DBusException:
                 pass
         elif not WAYLAND:
@@ -1479,7 +1483,15 @@ class FocusService(dbus.service.Object):
         if query is not None:
             current = query()
             if current[0] != self._window[0]:
-                self.editable = False if not current[0] else None
+                if current[0]:
+                    last_real = getattr(self, "_last_real_window", "")
+                    if last_real and current[0] != last_real:
+                        self.revision = getattr(self, "revision", 0) + 1
+                    self._last_real_window = current[0]
+                    self.editable = None
+                else:
+                    self.editable = False
+                self._focus_identity = None
             self._window = current
         return self._window
 
@@ -1503,6 +1515,30 @@ class FocusService(dbus.service.Object):
                 Atspi.Role.DOCUMENT_EMAIL,
                 Atspi.Role.AUTOCOMPLETE,
             })
+            self._non_editable_roles = frozenset({
+                Atspi.Role.PUSH_BUTTON,
+                Atspi.Role.TOGGLE_BUTTON,
+                Atspi.Role.CHECK_BOX,
+                Atspi.Role.RADIO_BUTTON,
+                Atspi.Role.MENU,
+                Atspi.Role.MENU_BAR,
+                Atspi.Role.MENU_ITEM,
+                Atspi.Role.CHECK_MENU_ITEM,
+                Atspi.Role.RADIO_MENU_ITEM,
+                Atspi.Role.PAGE_TAB,
+                Atspi.Role.LIST_ITEM,
+                Atspi.Role.TREE_ITEM,
+                Atspi.Role.SLIDER,
+                Atspi.Role.SCROLL_BAR,
+                Atspi.Role.LINK,
+                Atspi.Role.TOOL_BAR,
+                Atspi.Role.STATUS_BAR,
+                Atspi.Role.DESKTOP_FRAME,
+                Atspi.Role.DESKTOP_ICON,
+                Atspi.Role.ICON,
+                Atspi.Role.IMAGE,
+                Atspi.Role.LABEL,
+            })
             self._editable_state = Atspi.StateType.EDITABLE
             listener = Atspi.EventListener.new(self._on_a11y_focus)
             if listener.register("object:state-changed:focused"):
@@ -1510,21 +1546,100 @@ class FocusService(dbus.service.Object):
         except Exception:
             self.a11y_listener = None
 
+    @staticmethod
+    def _is_descendant_pid(pid, ancestor_pid):
+        if not pid or pid <= 0:
+            return False
+        if pid == ancestor_pid:
+            return True
+        current = pid
+        for _ in range(6):
+            try:
+                stat = Path(f"/proc/{current}/stat").read_text(encoding="ascii", errors="ignore")
+                close = stat.rfind(")")
+                if close < 0:
+                    return False
+                ppid = int(stat[close + 2:].split()[1])
+            except (OSError, ValueError, IndexError):
+                return False
+            if ppid == ancestor_pid:
+                return True
+            if ppid <= 1 or ppid == current:
+                return False
+            current = ppid
+        return False
+
+    def _ignore_a11y_app(self, app):
+        if app is None:
+            return False
+        try:
+            pid = int(app.get_process_id() or 0)
+        except Exception:
+            pid = 0
+        if self._is_descendant_pid(pid, os.getpid()):
+            return True
+        try:
+            name = (app.get_name() or "").casefold()
+        except Exception:
+            name = ""
+        return name in {
+            "revoice", "webkitwebprocess", "webkitnetworkprocess",
+            "plasmashell", "kwin_wayland", "kwin_x11", "kded5", "kded6",
+            "xdg-desktop-portal", "xdg-desktop-portal-kde", "org.kde.kglobalaccel",
+        }
+
+    def _classify_a11y_source(self, source):
+        """Return True for editable text targets, False for confirmed non-text controls, None when ambiguous."""
+        node = source
+        first_role = None
+        for _ in range(5):
+            if node is None:
+                break
+            try:
+                role = node.get_role()
+                if first_role is None:
+                    first_role = role
+                if role in self._editable_roles:
+                    return True
+                states = node.get_state_set()
+                if states is not None and self._editable_state is not None and states.contains(self._editable_state):
+                    return True
+                node = node.get_parent()
+            except Exception:
+                break
+        if first_role in getattr(self, "_non_editable_roles", ()):
+            return False
+        return None
+
     def _on_a11y_focus(self, event):
         try:
+            # Ignore blur (detail1 == 0) events: they arrive asynchronously out of order
+            # across apps and fire on tooltips/menus, falsely marking text boxes non-editable.
             if not event or not event.detail1 or event.source is None:
                 return
             source = event.source
             app = source.get_application()
-            if app is not None and app.get_process_id() == os.getpid():
+            if self._ignore_a11y_app(app):
                 return
-            role = source.get_role()
-            states = source.get_state_set()
-            is_editable = (
-                role in self._editable_roles
-                or (states is not None and self._editable_state is not None and states.contains(self._editable_state))
-            )
-            self.editable = bool(is_editable)
+            editable = self._classify_a11y_source(source)
+            self.editable = editable
+            try:
+                pid = int(app.get_process_id() or 0) if app is not None else 0
+            except Exception:
+                pid = 0
+            try:
+                role = int(source.get_role())
+            except Exception:
+                role = -1
+            try:
+                name = source.get_name() or ""
+            except Exception:
+                name = ""
+            identity = (pid, role, name)
+            previous = getattr(self, "_focus_identity", None)
+            if previous is not None and identity != previous and editable is not None:
+                self.revision = getattr(self, "revision", 0) + 1
+            self._focus_identity = identity
         except Exception:
             pass
 
@@ -1544,7 +1659,15 @@ class FocusService(dbus.service.Object):
     def Changed(self, token, app_class):
         new_token, new_class = str(token), str(app_class)
         if new_token != self._window[0]:
-            self.editable = False if not new_token else None
+            if new_token:
+                last_real = getattr(self, "_last_real_window", "")
+                if last_real and new_token != last_real:
+                    self.revision = getattr(self, "revision", 0) + 1
+                self._last_real_window = new_token
+                self.editable = None
+            else:
+                self.editable = False
+            self._focus_identity = None
         self._window = (new_token, new_class)
 
     def _lock_changed(self, locked):
@@ -1976,17 +2099,22 @@ class Paste:
         if hasattr(self.keyboard, "send_paste"):
             self.keyboard.send_paste(terminal)
             return
-        keys = [ecodes.KEY_LEFTCTRL]
+        modifiers = [ecodes.KEY_LEFTCTRL]
         if terminal:
-            keys.append(ecodes.KEY_LEFTSHIFT)
-        keys.append(ecodes.KEY_V)
+            modifiers.append(ecodes.KEY_LEFTSHIFT)
         try:
-            for key in keys:
+            for key in modifiers:
                 self.keyboard.write(ecodes.EV_KEY, key, 1)
                 self.keyboard.syn()
+            time.sleep(.008)
+            self.keyboard.write(ecodes.EV_KEY, ecodes.KEY_V, 1)
+            self.keyboard.syn()
             time.sleep(.025)
         finally:
-            for key in reversed(keys):
+            self.keyboard.write(ecodes.EV_KEY, ecodes.KEY_V, 0)
+            self.keyboard.syn()
+            time.sleep(.008)
+            for key in reversed(modifiers):
                 self.keyboard.write(ecodes.EV_KEY, key, 0)
                 self.keyboard.syn()
 
@@ -2183,7 +2311,9 @@ def read_wayland_clipboard():
         types = [mime for mime in types if mime == "image/png"
                  or not mime.startswith(("image/", "application/x-qt-image"))]
     if len(types) > 16:
-        raise ClipboardError("The clipboard has too many formats to restore safely.")
+        preferred = [mime for mime in types if mime in (*TEXT_MIMES, "text/html", "text/uri-list", "image/png")]
+        remainder = [mime for mime in types if mime not in preferred]
+        types = (preferred + remainder)[:16]
     def read(mime):
         return subprocess.run([str(WAYLAND_CLIPBOARD), "--read", mime],
                               capture_output=True, timeout=1, check=True).stdout

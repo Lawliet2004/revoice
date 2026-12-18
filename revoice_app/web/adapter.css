@@ -139,6 +139,12 @@ h2 { font-size: 1.29rem; letter-spacing: -.022em; font-weight: 630; }
   color: var(--color-ink);
   background: var(--color-surface-3);
 }
+#polish[aria-pressed="true"] {
+  border-color: var(--color-accent-border);
+  background: var(--soft-accent);
+  color: var(--color-ink);
+}
+#polish[aria-pressed="true"] svg { color: var(--color-accent); }
 
 #recorder {
   display: flex;

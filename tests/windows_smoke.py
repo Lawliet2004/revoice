@@ -73,19 +73,22 @@ def test_dashboard(native_rate=16000, native_shortcut=False):
         thread.start()
         data = Path(folder)
         store = Store(data / "settings.json", data / "history.json")
-        store.set("provider", "openai")
+        def local_dictate(audio, token, language, cancelled, partial, finalized, **kwargs):
+            return speech.api_segments(audio, token, language, cancelled, finalized)
+
         root = tk.Tk()
         desktop = Mock()
         factory = WindowsDesktop if native_shortcut else lambda _emit: desktop
-        with patch.dict(sys.modules, sounddevice=fake_sounddevice), patch.object(
+        with patch.dict(sys.modules, sounddevice=fake_sounddevice), patch.object(speech, "codex_dictate", local_dictate), patch.object(
             speech, "API_URL", f"http://127.0.0.1:{server.server_port}/",
         ):
             app = Dashboard(root, store, desktop_factory=factory)
             try:
-                app.api_key.set("")
                 app.toggle()
-                assert app.state == "idle" and "API key" in app.status.get()
-                app.api_key.set("synthetic-key")
+                assert app.state == "idle" and "Codex" in app.status.get()
+                profile = data / "auth.json"
+                profile.write_text(json.dumps({"tokens": {"access_token": "synthetic-key"}}))
+                app.profile.set(str(profile))
                 app.record_button.invoke()
                 assert app.state == "recording"
                 app.record_button.invoke()

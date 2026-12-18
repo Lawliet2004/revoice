@@ -42,7 +42,7 @@ const cancel = document.querySelector('.hud-stop');
 const send = action => window.webkit.messageHandlers.revoice.postMessage(JSON.stringify({action}));
 const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
 const state = {
-  listening: false, active: false, handsFree: false, level: 0, reducedMotion: false,
+  listening: false, active: false, handsFree: false, polishing: false, level: 0, reducedMotion: false,
   waveform: 'bars', live: false, text: '', paper: false, surface: 'charcoal', pillSize: 'compact',
 };
 
@@ -191,7 +191,7 @@ function showText() {
   }
   transcript.hidden = false;
   const value = String(state.text || '').trim();
-  const next = value || (state.listening ? 'Listening…' : 'Finishing…');
+  const next = value || (state.listening ? 'Listening…' : state.polishing ? 'Polishing…' : 'Finishing…');
   if (next === shown) return;
   shown = next;
   transcript.textContent = next;
@@ -200,13 +200,14 @@ function showText() {
 }
 
 window.renderState = ({
-  listening = false, handsFree = false, level = 0, reducedMotion = false,
+  listening = false, handsFree = false, polishing = false, level = 0, reducedMotion = false,
   waveform = 'bars', live = false, text = '', paper = false, surface = '', active = false,
   accent = '#1d1d1f', ink: inkColor = '#1d1d1f', sheet = '#ffffff', pillSize = 'compact',
 } = {}) => {
   state.listening = !!listening;
   state.active = active === undefined ? !!listening : !!active;
   state.handsFree = !!handsFree;
+  state.polishing = !!polishing;
   state.level = Number.isFinite(level) ? level : 0;
   state.reducedMotion = !!reducedMotion;
   state.waveform = ['bars', 'ribbon', 'ink', 'dots'].includes(waveform) ? waveform : 'bars';
@@ -227,8 +228,8 @@ window.renderState = ({
   pill.style.setProperty('--pill-accent', accent || '#1d1d1f');
   pill.style.setProperty('--pill-ink', inkColor || '#1d1d1f');
   pill.style.setProperty('--pill-sheet', sheet || '#ffffff');
-  phaseLabel.textContent = state.handsFree ? 'Hands-free' : state.listening ? 'Listening' : 'Finishing…';
-  pill.setAttribute('aria-label', state.handsFree ? 'Hands-free recording' : state.listening ? 'Listening' : 'Finishing dictation');
+  phaseLabel.textContent = state.handsFree ? 'Hands-free' : state.listening ? 'Listening' : state.polishing ? 'Polishing…' : 'Finishing…';
+  pill.setAttribute('aria-label', state.handsFree ? 'Hands-free recording' : state.listening ? 'Listening' : state.polishing ? 'Polishing text' : 'Finishing dictation');
   cancel.hidden = !state.active;
   document.documentElement.classList.toggle('reduce-motion', reduced());
   showText();
@@ -237,7 +238,12 @@ window.renderState = ({
   else stopLoop();
 };
 paint();
+cancel.addEventListener('pointerdown', event => { event.stopPropagation(); });
+cancel.addEventListener('mousedown', event => { event.stopPropagation(); });
 cancel.addEventListener('click', event => { event.stopPropagation(); send('cancel'); });
-pill.addEventListener('click', () => { if (state.listening) send('stop'); });
+pill.addEventListener('click', event => {
+  if (event.target.closest('.hud-stop')) return;
+  if (state.listening) send('stop');
+});
 </script>
 </body>

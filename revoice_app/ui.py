@@ -1,20 +1,21 @@
 """Revoice's dashboard, transcript history, and settings."""
 
 import json
-import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 from gi.repository import Gdk, GLib, Gtk, Pango
 
+from . import polish
 from .appearance import (
     ACCENTS, ACCENT_LABELS, ACCOUNTS, APPEARANCE_PRESETS, DARK_TONES_ORDERED, LIGHT_TONES,
     PAPER as THEMES, TONE_LABELS, account_view, accent_rgb, border_style, icon_rgb, is_dark,
     listening, pill_position, reading, resolved, stylesheet, surface_rgb, tone_preview_colors, web_appearance,
 )
 from .config import (
-    DEFAULTS, HISTORY_DAYS, VERSION, candidate_claude_logins, candidate_logins, claude_available, claude_token,
+    DEFAULTS, HISTORY_DAYS, VERSION, candidate_logins,
     codex_token, connection_label, kept_until,
 )
 from .desktop import KDE, MODIFIER_ORDER, MODIFIERS, NAMED_KEYS, WAYLAND, X11_KEYSYMS, shortcut_backend_name, sources
@@ -256,14 +257,15 @@ def row(parent, title, description, control, icon=None):
         area.pack_start(badge, False, False, 0)
     body = box(spacing=4)
     body.pack_start(label(title, "row-title"), False, False, 0)
-    body.pack_start(label(description, "subtle", True), False, False, 0)
+    if description:
+        body.pack_start(label(description, "subtle", True), False, False, 0)
     area.pack_start(body, True, True, 0)
     if control:
         control.set_valign(Gtk.Align.CENTER)
         area.pack_end(control, False, False, 0)
     outer.pack_start(area, True, True, 0)
     parent.pack_start(outer, False, False, 0)
-    return body.get_children()[1]
+    return body.get_children()[1] if description else None
 
 
 def small_time(value):
@@ -582,6 +584,8 @@ class Window(Gtk.ApplicationWindow):
                 self.home.evaluate_javascript("window.copyConfirmed()", -1)
         elif action == "language" and isinstance(value, str):
             self.language_combo.set_active_id(value, notify=True)
+        elif action == "polish" and isinstance(value, bool):
+            self.toggle_polish(value, open_on_missing=True)
 
     def visible_transcript(self):
         if self.app.state != "idle":
@@ -609,6 +613,9 @@ class Window(Gtk.ApplicationWindow):
             "appearance": web_appearance(self.store.settings),
             "language": self.store.settings["language"],
             "languages": self.desktop_languages,
+            "polish": bool(self.store.settings["polish_enabled"]),
+            "polishProvider": polish.PROVIDERS[self.store.settings["polish_provider"]][0],
+            "polishModel": self.store.settings["polish_model"],
             "text": self.visible_transcript(),
             "feedback": self.feedback_message,
             "error": self.feedback_error,
@@ -775,6 +782,7 @@ class Window(Gtk.ApplicationWindow):
         for key, title, glyph in (
             ("speech", "Accounts", "key"),
             ("general", "Dictation", "mic"),
+            ("polish", "AI polish", "sparkle"),
             ("appearance", "Appearance", "look"),
             ("history", "Privacy & Library", "history"),
         ):
@@ -792,13 +800,14 @@ class Window(Gtk.ApplicationWindow):
         # Accounts
         page = self.settings_page(
             "speech", "Accounts",
-            "Connect a speech provider. Only the active one hears you when you dictate.",
+            "Codex transcribes your voice. Set up optional text editing in AI polish.",
         )
         self.accounts = {}
         cards = box(spacing=12)
-        for provider in ("codex", "claude", "openai"):
-            cards.pack_start(self.account_card(provider), False, False, 0)
+        cards.pack_start(self.account_card("codex"), False, False, 0)
         page.pack_start(cards, False, False, 0)
+
+        self.make_polish_settings()
 
         # Dictation
         page = self.settings_page("general", "Dictation", "How you start dictating, what Revoice listens to, and where the words go.")
@@ -854,7 +863,7 @@ class Window(Gtk.ApplicationWindow):
         page.pack_start(shortcut_card, False, False, 0)
         output = group()
         row(output, "Paste into the focused app",
-            "Pastes into the field you were typing in, then restores your clipboard.",
+            "Off keeps text in Revoice. Turn on to paste into the original field if focus stays there.",
             self.switch("auto_paste", lambda: self.refresh_status()), "clipboard")
         row(output, "Paste key", "Automatic uses Ctrl+Shift+V in known terminals.",
             self.combo([("auto", "Automatic"), ("regular", "Ctrl+V"), ("terminal", "Ctrl+Shift+V")], "paste_key"), "terminal")
@@ -872,7 +881,7 @@ class Window(Gtk.ApplicationWindow):
         page.pack_start(self.named_group("LIBRARY", data), False, False, 0)
         facts = group()
         row(facts, "Recordings are never saved", "Audio stays in memory while you dictate and is dropped afterwards.", None, "mic")
-        row(facts, "Sign-ins stay where they are", "Revoice stores only the path to your Codex or Claude sign-in. OpenAI keys live in the desktop keyring.", None, "key")
+        row(facts, "Sign-ins stay where they are", "Revoice stores the path to your Codex sign-in. AI polish keys stay in the desktop keyring.", None, "key")
         page.pack_start(self.named_group("PRIVACY", facts), False, False, 0)
 
         page = self.settings_page(
@@ -1039,6 +1048,269 @@ class Window(Gtk.ApplicationWindow):
         self.navigate_settings("speech")
         self.apply_appearance()
 
+    def make_polish_settings(self):
+        page = self.settings_page(
+            "polish", "AI polish",
+            "Send finished text to a second provider for editing. Audio stays with your speech provider. "
+            "Free Gemini requests may be reviewed. Avoid sensitive text.",
+        )
+        settings = self.store.settings
+        fields = group()
+        page.pack_start(fields, False, False, 0)
+        self._syncing_polish = False
+        enabled = Gtk.Switch(active=settings["polish_enabled"])
+        self.polish_enabled_switch = enabled
+        row(fields, "Polish after dictation",
+            "Off uses ChatGPT/Codex transcription only (no API key calls). On edits with your model and keeps the original if editing fails.",
+            enabled)
+        model = Gtk.Entry(text=settings["polish_model"], width_chars=24)
+        url = Gtk.Entry(text=settings["polish_url"], placeholder_text="https://example.com/v1", width_chars=24)
+        key = Gtk.Entry(visibility=False, placeholder_text="Leave blank to reuse", width_chars=24)
+        key.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+        note = label("", "subtle", True)
+        drafts = {}
+
+        def choices(title, options, selected, changed=None):
+            strip = box(False, 2, "segmented")
+            buttons = {}
+            def select(value):
+                for name, chip in buttons.items():
+                    style = chip.get_style_context()
+                    if name == value:
+                        style.add_class("active")
+                    else:
+                        style.remove_class("active")
+                if changed:
+                    changed(value)
+            for value, caption in options:
+                chip = Gtk.RadioButton.new_with_label_from_widget(next(iter(buttons.values()), None), caption)
+                chip.set_mode(False)
+                chip.set_name("choice-chip")
+                strip.pack_start(chip, True, True, 0)
+                buttons[value] = chip
+            buttons[selected].set_active(True)
+            buttons[selected].get_style_context().add_class("active")
+            for name, chip in buttons.items():
+                chip.connect("toggled", lambda widget, k=name: select(k) if widget.get_active() else None)
+            row(fields, title, "", strip)
+            return buttons
+
+        current = settings["polish_provider"]
+
+        def changed(name):
+            nonlocal current
+            drafts[current] = (model.get_text(), selected_effort())
+            current = name
+            _, _, suggested, default = polish.PROVIDERS[name]
+            value, level = drafts.get(name, (suggested, default))
+            model.set_text(value)
+            efforts[level].set_active(True)
+            custom_row.set_visible(name == "custom")
+            key.set_text("")
+            check_key()
+
+        choices("Provider", [(k, v[0]) for k, v in polish.PROVIDERS.items()], current, changed)
+        row(fields, "Base URL", "Include the API version.", url)
+        custom_row = fields.get_children()[-1]
+        custom_row.show_all()
+        custom_row.set_no_show_all(True)
+        custom_row.set_visible(current == "custom")
+        url.connect("changed", lambda _: key.set_text(""))
+        row(fields, "Model", "Enter the provider’s model ID.", model)
+        efforts = choices("Reasoning effort", [(e, "None" if e == "none" else e.title()) for e in polish.EFFORTS],
+                          settings["polish_effort"])
+        efforts["none"].set_tooltip_text("Request no reasoning")
+        efforts["auto"].set_tooltip_text("Use the provider default")
+        def selected_effort():
+            return next(k for k, chip in efforts.items() if chip.get_active())
+        key_box = box(False, 6)
+        key_box.pack_start(key, True, True, 0)
+        key_box.pack_start(button("Forget", lambda _: run("forget"), "minimal"), False, False, 0)
+        key_status = row(fields, "API key", "Checking keyring…", key_box)
+
+        def check_key():
+            name, base = current, url.get_text()
+            if name == "custom":
+                key_status.set_text("Keys are saved per base URL.")
+                key.set_placeholder_text("Leave blank to reuse")
+                return
+            def display(saved):
+                if name == current:
+                    key_status.set_text("Saved in your keyring" if saved else "Enter a key for this provider.")
+                    key.set_placeholder_text("Leave blank to reuse" if saved else "Enter API key")
+                return False
+            def lookup():
+                try:
+                    saved = bool(polish.credential(dict(polish_provider=name, polish_url=base)))
+                except ValueError:
+                    saved = False
+                GLib.idle_add(display, saved)
+            threading.Thread(target=lookup, daemon=True).start()
+
+        self.check_polish_key = check_key
+        editor = box(spacing=8)
+        title = box(False)
+        title.pack_start(label("Editing prompt", "row-title"), True, True, 0)
+        prompt = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        prompt.set_left_margin(12)
+        prompt.set_right_margin(12)
+        prompt.set_top_margin(10)
+        prompt.set_bottom_margin(10)
+        buffer = prompt.get_buffer()
+        buffer.set_text(settings["polish_prompt"] or polish.PROMPT)
+        title.pack_end(button("Reset prompt", lambda _: buffer.set_text(polish.PROMPT), "minimal"), False, False, 0)
+        editor.pack_start(title, False, False, 0)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroll.set_shadow_type(Gtk.ShadowType.IN)
+        scroll.set_min_content_height(140)
+        scroll.add(prompt)
+        editor.pack_start(scroll, False, False, 0)
+        page.pack_start(editor, False, False, 0)
+        actions = box(False, 8)
+        actions.pack_end(button("Save changes", lambda _: run("save"), "action"), False, False, 0)
+        actions.pack_end(button("Test with sample", lambda _: run("test")), False, False, 0)
+        actions.pack_start(note, True, True, 0)
+        page.pack_start(actions, False, False, 0)
+
+        def run(action):
+            instructions = buffer.get_text(*buffer.get_bounds(), False).strip()
+            values = dict(polish_enabled=enabled.get_active(), polish_provider=current,
+                          polish_url=url.get_text().strip() if current == "custom" else settings["polish_url"],
+                          polish_model=model.get_text().strip(),
+                          polish_effort=selected_effort(),
+                          polish_prompt="" if instructions == polish.PROMPT else instructions)
+            secret = key.get_text().strip()
+            page.set_sensitive(False)
+            note.set_text("Testing…" if action == "test" else "Updating…")
+
+            def finish(message, success):
+                page.set_sensitive(True)
+                if success and action == "forget" and settings["polish_enabled"]:
+                    if polish.endpoint(values) == polish.endpoint(settings):
+                        enabled.set_active(False)
+                        self.save("polish_enabled", False)
+                if success and action == "save":
+                    try:
+                        self.store.update(values)
+                    except OSError:
+                        message = "Couldn’t save settings."
+                    else:
+                        self.sync_polish_controls()
+                if success and action != "test":
+                    key.set_text("")
+                    check_key()
+                note.set_text(message)
+                return False
+
+            def work():
+                try:
+                    if action == "test":
+                        output, error = polish.attempt(polish.SAMPLE, values, secret)
+                        GLib.idle_add(finish, error or "Connected. " + output[:120], not error)
+                        return
+                    if action == "forget":
+                        polish.credential(values, "")
+                        message = "Key removed."
+                    else:
+                        polish.prepare(values, secret)
+                        message = "Changes saved."
+                    GLib.idle_add(finish, message, True)
+                except ValueError as error:
+                    GLib.idle_add(finish, str(error), False)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def on_polish_switch(widget, _param):
+            if self._syncing_polish:
+                return
+            want = widget.get_active()
+            if not want:
+                if self.save("polish_enabled", False):
+                    note.set_text("AI polish off. Using Codex transcription only.")
+                    self.sync_polish_controls()
+                return
+            instructions = buffer.get_text(*buffer.get_bounds(), False).strip()
+            values = dict(polish_enabled=True, polish_provider=current,
+                          polish_url=url.get_text().strip() if current == "custom" else settings["polish_url"],
+                          polish_model=model.get_text().strip(),
+                          polish_effort=selected_effort(),
+                          polish_prompt="" if instructions == polish.PROMPT else instructions)
+            secret = key.get_text().strip()
+
+            def apply_toggle(error_msg):
+                if error_msg:
+                    note.set_text(error_msg)
+                    return False
+                try:
+                    self.store.update(values)
+                except OSError:
+                    note.set_text("Couldn’t save settings.")
+                    self.sync_polish_controls()
+                    return False
+                if secret:
+                    key.set_text("")
+                    check_key()
+                note.set_text("AI polish enabled.")
+                self.sync_polish_controls()
+                return False
+
+            def verify():
+                try:
+                    polish.prepare(values, secret)
+                    GLib.idle_add(apply_toggle, "")
+                except ValueError as error:
+                    GLib.idle_add(apply_toggle, str(error))
+
+            threading.Thread(target=verify, daemon=True).start()
+
+        enabled.connect("notify::active", on_polish_switch)
+
+    def sync_polish_controls(self):
+        active = bool(self.store.settings["polish_enabled"])
+        self._syncing_polish = True
+        try:
+            sw = getattr(self, "polish_enabled_switch", None)
+            if sw is not None and sw.get_active() != active:
+                sw.set_active(active)
+        finally:
+            self._syncing_polish = False
+        if hasattr(self.app, "sync_tray_polish"):
+            self.app.sync_tray_polish()
+        if getattr(self, "home", None):
+            self.refresh_home()
+
+    def toggle_polish(self, active, open_on_missing=False):
+        if not active:
+            if self.save("polish_enabled", False):
+                self.sync_polish_controls()
+                self.feedback("AI polish off. Using Codex transcription only.")
+            return
+        values = self.store.settings.copy()
+        values["polish_enabled"] = True
+
+        def finish(error_msg):
+            if error_msg:
+                self.sync_polish_controls()
+                self.feedback(error_msg, error=True)
+                if open_on_missing:
+                    self.open_settings("polish")
+                return False
+            if self.save("polish_enabled", True):
+                self.sync_polish_controls()
+                provider_name = polish.PROVIDERS[self.store.settings["polish_provider"]][0]
+                self.feedback(f"AI polish on ({provider_name}).")
+            return False
+
+        def check():
+            try:
+                polish.prepare(values, "")
+                GLib.idle_add(finish, "")
+            except ValueError as error:
+                GLib.idle_add(finish, str(error))
+
+        threading.Thread(target=check, daemon=True).start()
+
     def settings_page(self, key, title, description):
         scroller = Gtk.ScrolledWindow()
         scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -1049,6 +1321,8 @@ class Window(Gtk.ApplicationWindow):
         return page
 
     def navigate_settings(self, page):
+        if page == "polish":
+            self.check_polish_key()
         self.settings_pages.set_visible_child_name(page)
         for key, item in self.settings_nav.items():
             style = item.get_style_context()
@@ -1146,8 +1420,7 @@ class Window(Gtk.ApplicationWindow):
     def refresh_status(self):
         provider = self.store.settings["provider"]
         ready = self.app.ready
-        names = {"codex": "Codex", "claude": "Claude", "openai": "OpenAI API"}
-        self.side_provider.set_text(names.get(provider, "Codex"))
+        self.side_provider.set_text("Codex")
         self.side_status.set_text("Connected" if ready else "Connect account")
         self.provider_button.set_tooltip_text(connection_label(provider, ready))
         self.provider_button.get_accessible().set_name(connection_label(provider, ready))
@@ -1246,6 +1519,10 @@ class Window(Gtk.ApplicationWindow):
             edit.set_valign(Gtk.Align.CENTER)
             edit.set_sensitive(self.app.state == "idle")
             top.pack_end(edit, False, False, 0)
+            if entry.get("original"):
+                original = button("Original", lambda _, text=entry["original"]: self.edit_transcript(text), "minimal")
+                original.set_sensitive(self.app.state == "idle")
+                top.pack_end(original, False, False, 0)
             inner.pack_start(top, False, False, 0)
             message = label(entry["text"], "manuscript-text", wrap=True)
             message.set_selectable(True)
@@ -1305,8 +1582,6 @@ class Window(Gtk.ApplicationWindow):
 
     def account_card(self, provider):
         copy = ACCOUNTS[provider]
-        glyphs = {"claude": "sparkle", "codex": "terminal", "openai": "key"}
-        modes = {"claude": "Subscription", "codex": "Subscription", "openai": "API Key"}
         card = box(name="account-card")
 
         body_wrap = pad(box(spacing=10), 16, 18, 16, 18)
@@ -1314,14 +1589,14 @@ class Window(Gtk.ApplicationWindow):
         icon_badge = box(False, name="provider-badge")
         icon_badge.set_size_request(44, 44)
         icon_badge.set_valign(Gtk.Align.START)
-        icon_badge.pack_start(Icon(glyphs.get(provider, "keys"), 20, INK), True, True, 0)
+        icon_badge.pack_start(Icon("terminal", 20, INK), True, True, 0)
         head.pack_start(icon_badge, False, False, 0)
 
         titles = box(spacing=5)
         titles.set_valign(Gtk.Align.CENTER)
         title_line = box(False, 8)
         title_line.pack_start(label(copy["title"], "account-title"), False, False, 0)
-        mode_tag = label(modes.get(provider, ""), "provider-mode-tag")
+        mode_tag = label("Subscription", "provider-mode-tag")
         mode_tag.set_valign(Gtk.Align.CENTER)
         title_line.pack_start(mode_tag, False, False, 0)
         titles.pack_start(title_line, False, False, 0)
@@ -1353,28 +1628,26 @@ class Window(Gtk.ApplicationWindow):
         body_wrap.pack_start(head, False, False, 0)
         card.pack_start(body_wrap, True, True, 0)
 
-        use = button("Set active", lambda _button, selected=provider: self.use_provider(selected), "secondary", "check")
         footer = box(name="account-footer")
         foot = pad(box(False, 8), 10, 16, 10, 16)
         sign = button(copy["sign"], lambda _button, selected=provider: self.sign_in_provider(selected), "action")
         existing = button("Use existing", lambda _button, selected=provider: self.use_existing(selected), "action")
         choose = button("Choose profile…", lambda _button, selected=provider: self.choose_login(selected), "minimal")
         disconnect = button(
-            "Remove key" if provider == "openai" else "Disconnect",
+            "Disconnect",
             lambda _button, selected=provider: self.disconnect_provider(selected), "minimal",
         )
         disconnect.get_style_context().add_class("danger-link")
         foot.pack_start(sign, False, False, 0)
         foot.pack_start(existing, False, False, 0)
         foot.pack_start(choose, False, False, 0)
-        foot.pack_end(use, False, False, 0)
         foot.pack_end(disconnect, False, False, 0)
         footer.pack_start(foot, True, True, 0)
         card.pack_start(footer, False, False, 0)
 
         self.accounts[provider] = SimpleNamespace(
             card=card, status=status, status_pill=status_pill, dot=dot, detail=detail, path=path, badge=badge,
-            existing=existing, choose=choose, disconnect=disconnect, use=use, sign=sign,
+            existing=existing, choose=choose, disconnect=disconnect, sign=sign,
         )
         return card
 
@@ -1545,36 +1818,12 @@ class Window(Gtk.ApplicationWindow):
             for child in widget.get_children():
                 yield from self.walk(child)
 
-    def saved_login(self, provider):
-        if provider == "claude":
-            return self.store.settings["claude_auth"]
-        if provider == "codex":
-            return self.store.settings["codex_auth"]
-        return ""
-
-    def login_file(self, provider):
-        if provider == "openai":
-            return None
-        candidates = candidate_claude_logins() if provider == "claude" else candidate_logins()
-        return next((path for path in candidates if path.is_file()), None)
-
-    def provider_ready(self, provider):
-        if provider == "openai":
-            return bool(getattr(self.app, "key", ""))
-        if provider == "claude":
-            return claude_available(self.store.settings["claude_auth"])
-        try:
-            codex_token(self.store.settings["codex_auth"])
-        except ValueError:
-            return False
-        return True
-
     def refresh_accounts(self):
         active = self.store.settings["provider"]
         for provider, widgets in self.accounts.items():
-            ready = self.provider_ready(provider)
-            saved = self.saved_login(provider)
-            found = self.login_file(provider)
+            ready = self.app.ready
+            saved = self.store.settings["codex_auth"]
+            found = next((path for path in candidate_logins() if path.is_file()), None)
             view = account_view(provider, ready, provider == active, saved, found)
             widgets.status.set_text("Connected" if ready else "Not connected")
             widgets.dot.set_active(ready)
@@ -1599,11 +1848,10 @@ class Window(Gtk.ApplicationWindow):
                 style.add_class("active")
             else:
                 style.remove_class("active")
-            self.show_action(widgets.sign, not ready or provider == "openai" or not saved)
+            self.show_action(widgets.sign, not ready or not saved)
             self.show_action(widgets.existing, view["show_existing"])
             self.show_action(widgets.choose, view["show_choose"])
             self.show_action(widgets.disconnect, view["show_disconnect"])
-            self.show_action(widgets.use, ready and view["show_use"])
 
     def show_action(self, widget, visible):
         widget.set_visible(visible)
@@ -1611,29 +1859,19 @@ class Window(Gtk.ApplicationWindow):
         if isinstance(parent, Gtk.FlowBoxChild):
             parent.set_visible(visible)
 
-    def use_provider(self, provider):
-        if self.store.settings["provider"] != provider:
-            if not self.save("provider", provider):
-                return
-        if provider == "openai":
-            self.app.load_key()
-        self.refresh_status()
-
     def use_saved_login(self, provider, path):
-        reader = claude_token if provider == "claude" else codex_token
-        setting = "claude_auth" if provider == "claude" else "codex_auth"
         try:
-            reader(str(path))
+            codex_token(str(path))
         except ValueError as error:
             self.feedback(str(error), error=True)
             return
-        if not self.save(setting, str(path)):
+        if not self.save("codex_auth", str(path)):
             return
-        self.use_provider(provider)
+        self.refresh_status()
         self.feedback(ACCOUNTS[provider]["connected"] + ".")
 
     def use_existing(self, provider):
-        found = self.login_file(provider)
+        found = next((path for path in candidate_logins() if path.is_file()), None)
         if found:
             self.use_saved_login(provider, found)
 
@@ -1643,7 +1881,7 @@ class Window(Gtk.ApplicationWindow):
         )
         picker.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Use sign-in", Gtk.ResponseType.OK)
         picker.set_show_hidden(True)
-        current = self.saved_login(provider)
+        current = self.store.settings["codex_auth"]
         folder = Path(current).parent if current else Path.home()
         picker.set_current_folder(str(folder if folder.is_dir() else Path.home()))
         if picker.run() == Gtk.ResponseType.OK:
@@ -1655,56 +1893,15 @@ class Window(Gtk.ApplicationWindow):
             picker.destroy()
 
     def sign_in_provider(self, provider):
-        self.use_provider(provider)
-        if provider == "openai":
-            self.api_dialog()
-            return
-        message = self.app.start_claude_login() if provider == "claude" else self.app.start_login()
+        message = self.app.start_login()
         folded = message.casefold()
         failed = folded.startswith("install") or folded.startswith("open a terminal") or "couldn’t" in message
         self.feedback(message, error=failed)
 
     def disconnect_provider(self, provider):
-        if provider == "openai":
-            error = self.app.update_key("")
-            if error:
-                self.feedback(error, error=True)
-                return
-        else:
-            if not self.save("claude_auth" if provider == "claude" else "codex_auth", ""):
-                return
-        self.refresh_status()
-        self.feedback(ACCOUNTS[provider]["disconnected"])
-
-    def api_dialog(self):
-        dialog, body = self.dialog("Connect OpenAI API", "Enter an OpenAI Platform API key. Revoice stores it in your desktop keyring.")
-        key = Gtk.Entry()
-        key.set_visibility(False)
-        key.set_placeholder_text("sk-…")
-        body.pack_start(key, False, False, 0)
-        feedback = label("", "status-error", True)
-        def save(_control, remove=False):
-            value = "" if remove else key.get_text().strip()
-            if not value and not remove:
-                feedback.set_text("Enter your API key.")
-                return
-            if value and not re.fullmatch(r"sk-[\w-]+", value):
-                feedback.set_text("Enter a valid OpenAI Platform key.")
-                return
-            error = self.app.update_key(value)
-            if error:
-                feedback.set_text(error)
-                return
+        if self.save("codex_auth", ""):
             self.refresh_status()
-            dialog.response(Gtk.ResponseType.OK)
-        key.connect("activate", save)
-        body.pack_start(button("Save key", save, "action"), False, False, 0)
-        if self.app.key:
-            body.pack_start(button("Remove key", lambda control: save(control, True), "minimal"), False, False, 0)
-        body.pack_start(feedback, False, False, 0)
-        dialog.show_all()
-        dialog.run()
-        dialog.destroy()
+            self.feedback(ACCOUNTS[provider]["disconnected"])
 
     def shortcut_dialog(self):
         supports_mod_only = bool(getattr(getattr(self.app, "shortcuts", None), "supports_modifier_only", KDE))

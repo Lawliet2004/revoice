@@ -8,13 +8,11 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from .config import Store, claude_available, claude_token, codex_token, connection_label
+from . import polish
+from .config import Store, codex_token, connection_label
 from .speech import SpeechError, clean_transcript
 from .windows_audio import WindowsRecording
 from .windows_desktop import WindowsDesktop, single_instance
-
-PROVIDERS = {"OpenAI API": "openai", "Codex": "codex", "Claude": "claude"}
-
 
 class Dashboard:
     def __init__(self, root, store, desktop_factory=WindowsDesktop, recording_factory=WindowsRecording):
@@ -26,10 +24,7 @@ class Dashboard:
         self.state = "idle"
         self.generation = 0
         self.in_dialog = False
-        self.provider = tk.StringVar(value=next(label for label, key in PROVIDERS.items() if key == store.settings["provider"]))
-        self.api_key = tk.StringVar(value=os.environ.get("OPENAI_API_KEY", ""))
         self.profile = tk.StringVar(value=store.settings["codex_auth"])
-        self.claude_profile = tk.StringVar(value=store.settings["claude_auth"])
         self.keep_history = tk.BooleanVar(value=store.settings["save_history"])
         self.status = tk.StringVar()
         self.shortcut = tk.StringVar(value="Registering the global shortcut…")
@@ -70,21 +65,15 @@ class Dashboard:
         heading.pack(fill="x")
         ttk.Label(heading, text="Revoice", style="Title.TLabel").pack(side="left")
         ttk.Button(heading, text="Dictionary", command=self.dictionary).pack(side="right")
+        ttk.Button(heading, text="AI polish", command=self.polish_settings).pack(side="right", padx=6)
         self.connection_label = ttk.Label(heading, style="Subtle.TLabel")
         self.connection_label.pack(side="right", padx=15)
 
         connection = ttk.Frame(main)
         connection.pack(fill="x", pady=16)
-        provider = ttk.Combobox(connection, textvariable=self.provider, values=tuple(PROVIDERS),
-                                state="readonly", width=15)
-        provider.pack(side="left", padx=(0, 10))
-        provider.bind("<<ComboboxSelected>>", self.change_provider)
-        self.key_label = ttk.Label(connection, text="API key")
-        self.api_entry = ttk.Entry(connection, textvariable=self.api_key, show="*", width=24)
-        self.api_key.trace_add("write", lambda *_: self.update_connection())
-        self.sign_button = ttk.Button(connection)
-        self.profile_button = ttk.Button(connection, text="Choose profile…", command=self.choose_profile)
-        self.refresh_provider()
+        ttk.Button(connection, text="Sign in with Codex", command=self.sign_codex).pack(side="left", padx=(0, 8))
+        ttk.Button(connection, text="Choose profile…", command=self.choose_profile).pack(side="left")
+        self.update_connection()
 
         controls = ttk.Frame(main, padding=18, style="Recorder.TFrame")
         controls.pack(fill="x")
@@ -129,28 +118,8 @@ class Dashboard:
             self.display(self.store.history[0]["text"])
 
     def update_connection(self):
-        provider = PROVIDERS[self.provider.get()]
-        if provider == "openai":
-            ready = bool(self.api_key.get().strip())
-        elif provider == "claude":
-            ready = claude_available(self.claude_profile.get())
-        else:
-            ready = bool(self.profile.get())
-        self.connection_label.configure(text=connection_label(provider, ready) if ready else "")
-
-    def refresh_provider(self):
-        for widget in (self.api_entry, self.key_label, self.profile_button, self.sign_button):
-            widget.pack_forget()
-        provider = PROVIDERS[self.provider.get()]
-        if provider == "openai":
-            self.key_label.pack(side="left", padx=(6, 8))
-            self.api_entry.pack(side="left", fill="x", expand=True)
-        else:
-            self.sign_button.configure(text=f"Sign in with {self.provider.get()}",
-                                       command=self.sign_claude if provider == "claude" else self.sign_codex)
-            self.sign_button.pack(side="left", padx=(0, 8))
-            self.profile_button.pack(side="left")
-        self.update_connection()
+        ready = bool(self.profile.get())
+        self.connection_label.configure(text=connection_label("codex", ready) if ready else "")
 
     def clean(self):
         text = self.transcript.get("1.0", "end-1c")
@@ -162,6 +131,73 @@ class Dashboard:
         self.transcript.replace("1.0", "end-1c", cleaned)
         self.transcript.edit_separator()
         self.status.set("Cleaned up. Press Ctrl+Z to undo.")
+
+    def polish_settings(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("AI polish")
+        dialog.transient(self.root)
+        frame = ttk.Frame(dialog, padding=18)
+        frame.pack(fill="both", expand=True)
+        frame.columnconfigure(1, weight=1)
+        settings = self.store.settings
+        enabled = tk.BooleanVar(value=settings["polish_enabled"])
+        ttk.Checkbutton(frame, text="Polish after dictation", variable=enabled).grid(columnspan=2, sticky="w")
+        ttk.Label(frame, text="Send finished text to the selected provider. Free Gemini requests may be reviewed.",
+                  wraplength=490).grid(columnspan=2, sticky="w", pady=8)
+        names = {v[0]: k for k, v in polish.PROVIDERS.items()}
+        provider = ttk.Combobox(frame, values=list(names), state="readonly")
+        provider.set(polish.PROVIDERS[settings["polish_provider"]][0])
+        model = ttk.Entry(frame)
+        model.insert(0, settings["polish_model"])
+        url = tk.StringVar(value=settings["polish_url"])
+        base = ttk.Entry(frame, textvariable=url)
+        effort = ttk.Combobox(frame, values=polish.EFFORTS, state="readonly")
+        effort.set(settings["polish_effort"])
+        key = ttk.Entry(frame, show="*")
+        url.trace_add("write", lambda *_: key.delete(0, "end"))
+        prompt = tk.Text(frame, wrap="word", width=48, height=11)
+        prompt.insert("1.0", settings["polish_prompt"] or polish.PROMPT)
+        for i, (title, field) in enumerate([
+            ("Provider", provider), ("Custom base URL", base), ("Model ID", model),
+            ("Reasoning effort", effort), ("API key (session only)", key), ("Editing prompt", prompt),
+        ], 2):
+            ttk.Label(frame, text=title).grid(row=i, column=0, sticky="w", padx=(0, 12))
+            field.grid(row=i, column=1, sticky="ew", pady=4)
+
+        def change(event=None):
+            name = names[provider.get()]
+            base.configure(state="normal" if name == "custom" else "disabled")
+            if event:
+                _, _, suggestion, default = polish.PROVIDERS[name]
+                model.delete(0, "end")
+                model.insert(0, suggestion)
+                effort.set(default)
+                key.delete(0, "end")
+
+        def save():
+            instructions = prompt.get("1.0", "end-1c").strip()
+            values = dict(polish_enabled=enabled.get(), polish_provider=names[provider.get()],
+                          polish_url=url.get().strip() if names[provider.get()] == "custom" else settings["polish_url"],
+                          polish_model=model.get().strip(),
+                          polish_effort=effort.get(), polish_prompt="" if instructions == polish.PROMPT else instructions)
+            try:
+                polish.prepare(values, key.get().strip())
+                self.store.update(values)
+            except (OSError, ValueError) as error:
+                messagebox.showerror("AI polish", str(error), parent=dialog)
+                return
+            dialog.destroy()
+
+        change()
+        provider.bind("<<ComboboxSelected>>", change)
+        ttk.Label(frame, text="Leave the prompt blank to restore the default.").grid(columnspan=2, sticky="w")
+        ttk.Button(frame, text="Save changes", command=save).grid(columnspan=2, sticky="e", pady=8)
+        self.in_dialog = True
+        try:
+            dialog.grab_set()
+            dialog.wait_window()
+        finally:
+            self.in_dialog = False
 
     def dictionary(self):
         dialog = tk.Toplevel(self.root)
@@ -228,14 +264,7 @@ class Dashboard:
             self.in_dialog = False
 
     def sign_codex(self):
-        self.provider.set("Codex")
-        self.change_provider(None)
         self.status.set(self.open_cli("codex", ["login"], "Codex"))
-
-    def sign_claude(self):
-        self.provider.set("Claude")
-        self.change_provider(None)
-        self.status.set(self.open_cli("claude", [], "Claude Code"))
 
     def open_cli(self, program, args, title):
         binary = shutil.which(program)
@@ -247,21 +276,9 @@ class Dashboard:
             return f"Revoice couldn’t open {title}. Choose the sign-in file instead."
         return f"Finish signing in with {title}, then choose that profile."
 
-    def change_provider(self, _event):
-        self.save_setting("provider", PROVIDERS[self.provider.get()])
-        self.refresh_provider()
-
     def choose_profile(self):
-        provider = PROVIDERS[self.provider.get()]
-        claude = provider == "claude"
-        if claude:
-            home = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-            title = "Choose Claude credentials"
-            reader = claude_token
-        else:
-            home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-            title = "Choose Codex auth.json"
-            reader = codex_token
+        home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+        title = "Choose Codex auth.json"
         self.in_dialog = True
         try:
             path = filedialog.askopenfilename(
@@ -273,17 +290,13 @@ class Dashboard:
             self.in_dialog = False
         if path:
             try:
-                reader(path)
+                codex_token(path)
             except ValueError as error:
                 self.status.set(str(error))
                 return
-            if claude:
-                self.claude_profile.set(path)
-                self.save_setting("claude_auth", path)
-            else:
-                self.profile.set(path)
-                self.save_setting("codex_auth", path)
-            self.refresh_provider()
+            self.profile.set(path)
+            self.save_setting("codex_auth", path)
+            self.update_connection()
 
     def save_setting(self, key, value):
         old = self.store.settings[key]
@@ -294,27 +307,16 @@ class Dashboard:
             self.store.settings[key] = old
             self.status.set("Couldn’t save the setting to disk.")
 
-    def credential(self, provider):
-        if provider == "codex":
-            return codex_token(self.profile.get())
-        if provider == "claude":
-            return claude_token(self.claude_profile.get())
-        key = self.api_key.get().strip()
-        if not key:
-            raise ValueError("Enter an OpenAI API key before recording.")
-        return key
-
     def toggle(self):
         if self.in_dialog:
             return
         if self.state == "idle":
-            provider = PROVIDERS[self.provider.get()]
             try:
-                key = self.credential(provider)
+                key = codex_token(self.profile.get())
                 self.generation += 1
                 generation = self.generation
                 recording = self.recording_factory(
-                    {**self.store.settings, "provider": provider}, key,
+                    self.store.settings.copy(), key,
                     lambda kind, *values: self.events.put(("speech", generation, kind, values)),
                 )
                 recording.start()
@@ -367,6 +369,9 @@ class Dashboard:
     def finish(self, generation, kind, values):
         if generation != self.generation or self.recording is None:
             return
+        if kind == "polishing":
+            self.status.set("Polishing text…")
+            return
         if kind == "partial":
             if self.state == "recording" and values and isinstance(values[0], str):
                 self.display(values[0])
@@ -379,10 +384,13 @@ class Dashboard:
         self.recording = None
         transcript = values[1:] if kind == "error" else values
         if transcript:
-            text, duration = transcript
+            text, duration = transcript[:2]
+            original, warning = transcript[2:] or (None, "")
+            if warning:
+                message = "Using original. " + warning
             self.display(text)
             try:
-                self.store.add(text, duration)
+                self.store.add(text, duration, original=original)
             except OSError:
                 message += " Couldn’t save to the library."
             else:
@@ -416,14 +424,21 @@ class Dashboard:
 
     def refresh_history(self):
         self.clear_button.configure(state="normal" if self.store.history else "disabled")
-        self.history.configure(values=[f"{index + 1}. {' '.join(row['text'].split())[:56]}"
-                                       for index, row in enumerate(self.store.history)])
+        self.library_texts = []
+        titles = []
+        for index, row in enumerate(self.store.history, 1):
+            for field in ("text", "original"):
+                if field in row:
+                    self.library_texts.append(row[field])
+                    prefix = "Original · " if field == "original" else ""
+                    titles.append(f"{index}. {prefix}{' '.join(row[field].split())[:56]}")
+        self.history.configure(values=titles)
         self.history.set("Text library" if self.store.history else "Library is empty")
 
     def load_history(self, _event):
         index = self.history.current()
         if index >= 0:
-            self.display(self.store.history[index]["text"])
+            self.display(self.library_texts[index])
 
     def clear_history(self):
         self.in_dialog = True

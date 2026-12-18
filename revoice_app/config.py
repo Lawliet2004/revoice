@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 APP_ID = "io.github.revoice.Revoice"
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "revoice"
 DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "revoice"
 SETTINGS = CONFIG / "settings.json"
@@ -18,7 +18,7 @@ HISTORY = DATA / "history.json"
 LOGIN_HOME = DATA / "codex"
 CLAUDE_LOGIN_HOME = DATA / "claude"
 HISTORY_DAYS = 3
-PROVIDERS = ("codex", "claude", "openai")
+PROVIDERS = ("codex",)
 PROVIDER_NAMES = {"codex": "Codex", "claude": "Claude", "openai": "OpenAI"}
 CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
@@ -30,6 +30,8 @@ DEFAULTS = {
     "waveform": "bars", "pill_size": "compact", "live_pill": False, "pill_surface": "charcoal",
     "pill_position": "bottom", "border_style": "subtle",
     "dictionary": {},
+    "polish_enabled": False, "polish_provider": "gemini", "polish_url": "",
+    "polish_model": "gemini-3.5-flash-lite", "polish_effort": "minimal", "polish_prompt": "",
     "density": "regular", "reading_face": "sans",
 }
 
@@ -77,6 +79,9 @@ class Store:
             if valid_text(source) and valid_text(target) and source.strip() and target.strip()
             and len(source) <= 100 and len(target) <= 100
         }
+        from .polish import EFFORTS, PROVIDERS as POLISH_PROVIDERS
+        if self.settings["polish_provider"] not in POLISH_PROVIDERS or self.settings["polish_effort"] not in EFFORTS:
+            self.settings.update(polish_enabled=False, polish_provider="gemini", polish_effort="minimal")
         from .appearance import (
             ACCENTS, BORDER_STYLES, CORNERS, DENSITIES, PILL_POSITIONS, PILL_SIZES, PILL_SURFACES,
             READING_FACES, TEXT_SIZES, TONES, WAVEFORMS,
@@ -106,6 +111,8 @@ class Store:
                         or (isinstance(duration, float) and not math.isfinite(duration))):
                     duration = 0
                 entry = {"text": row["text"], "duration": duration}
+                if valid_text(row.get("original")):
+                    entry["original"] = row["original"]
                 if valid_text(row.get("at")):
                     entry["at"] = row["at"]
                 loaded.append(entry)
@@ -118,16 +125,21 @@ class Store:
             except OSError:
                 pass
 
+    def update(self, values):
+        write_json(self.settings_path, {**self.settings, **values})
+        self.settings.update(values)
+
     def set(self, key, value):
         self.settings[key] = value
         write_json(self.settings_path, self.settings)
 
-    def add(self, text, duration, now=None):
+    def add(self, text, duration, now=None, original=None):
         if not self.settings["save_history"]:
             return
         now = now or datetime.now()
         self.history = retain_history([{
             "text": text, "duration": duration, "at": now.isoformat(timespec="seconds"),
+            **({"original": original} if original and original != text else {}),
         }, *self.history], now)
         write_json(self.history_path, self.history)
 

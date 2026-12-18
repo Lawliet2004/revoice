@@ -170,16 +170,16 @@ body.overlay {
   margin-left: auto;
 }
 
-/* Cancel button — minimal, quiet on right */
+/* Cancel button — minimal, quiet on right with generous click target */
 .overlay .hud .hud-control {
   position: static;
   flex: none;
-  width: 18px;
-  height: 18px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
   background: transparent;
   color: currentColor;
-  opacity: 0.46;
+  opacity: 0.56;
   display: grid;
   place-items: center;
   cursor: pointer;
@@ -187,14 +187,14 @@ body.overlay {
 }
 
 .overlay .hud[data-size="regular"] .hud-control {
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
 }
 
 .overlay .hud[data-size="large"] .hud-control,
 .overlay .hud[data-live="true"] .hud-control {
-  width: 26px;
-  height: 26px;
+  width: 30px;
+  height: 30px;
 }
 
 .overlay .hud .hud-control svg {

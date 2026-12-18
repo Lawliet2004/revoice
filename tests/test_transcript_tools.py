@@ -75,8 +75,7 @@ class EditorTests(unittest.TestCase):
         app.copy = Mock(return_value=True)
         app.toggle = Mock()
         with patch("revoice_app.ui.sources", return_value=[("test", "Test microphone")]), \
-                patch.object(Window, "login_file", return_value=None), \
-                patch.object(Window, "provider_ready", return_value=False):
+                patch("revoice_app.ui.candidate_logins", return_value=[]):
             self.win = Window(app)
         self.addCleanup(self.win.destroy)
         self.wait(lambda: self.win.home.loaded)
@@ -96,6 +95,34 @@ class EditorTests(unittest.TestCase):
         self.win.home.evaluate_javascript(script, -1, None, None, None, done)
         self.wait(lambda: result)
         return result[0]
+
+    def test_polish_provider_and_effort_are_selectable(self):
+        from gi.repository import Gtk
+        def descendants(node):
+            yield node
+            if isinstance(node, Gtk.Container):
+                for child in node.get_children():
+                    yield from descendants(child)
+
+        with patch("revoice_app.polish.credential", return_value=""):
+            self.win.open_settings("polish")
+            page = self.win.settings_pages.get_visible_child()
+            options = {x.get_label(): x for x in descendants(page) if isinstance(x, Gtk.RadioButton)}
+            for name in ("Low", "Medium", "High", "Minimal", "Auto", "None"):
+                options[name].clicked()
+                self.assertTrue(options[name].get_active())
+            options["Custom"].clicked()
+            base = next(x for x in descendants(page) if isinstance(x, Gtk.Entry)
+                        and x.get_placeholder_text() == "https://example.com/v1")
+            self.assertTrue(base.get_parent().get_parent().get_visible())
+            base.set_text("https://example.com/v1")
+            options["None"].clicked()
+            save = next(x for x in descendants(page) if isinstance(x, Gtk.Button)
+                        and any(isinstance(y, Gtk.Label) and y.get_text() == "Save changes" for y in descendants(x)))
+            save.clicked()
+            self.wait(lambda: self.app.store.settings["polish_provider"] == "custom")
+            self.assertEqual(self.app.store.settings["polish_effort"], "none")
+            self.assertEqual(self.app.store.settings["polish_url"], "https://example.com/v1")
 
     def test_recording_cancel_and_editor_actions(self):
         self.js("transcript.value='A test, um, draft.'; transcript.dispatchEvent(new Event('input')); $('#record').click()")
@@ -137,3 +164,13 @@ class EditorTests(unittest.TestCase):
         self.assertEqual(self.app.store.settings["dictionary"], {"re voice": "ReVoice"})
         self.win.save_term(remove="re voice")
         self.assertEqual(self.app.store.settings["dictionary"], {})
+
+    def test_home_polish_toggle_switches_between_codex_only_and_polish(self):
+        self.assertEqual(self.js("$('#polish-label').textContent"), "Codex only")
+        with patch("revoice_app.polish.credential", return_value="saved-key"):
+            self.js("$('#polish').click()")
+            self.wait(lambda: self.app.store.settings["polish_enabled"] is True)
+            self.assertEqual(self.js("$('#polish-label').textContent"), "AI polish")
+            self.js("$('#polish').click()")
+            self.wait(lambda: self.app.store.settings["polish_enabled"] is False)
+            self.assertEqual(self.js("$('#polish-label').textContent"), "Codex only")

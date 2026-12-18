@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
 if __name__ == "__main__":
     if "--help" in sys.argv or "-h" in sys.argv:
@@ -26,10 +26,7 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gio, GLib, Gtk
 
 from .appearance import stylesheet, web_appearance
-from .config import (
-    APP_ID, CLAUDE_LOGIN_HOME, LOGIN_HOME, Store, api_key, claude_available, claude_token, codex_token,
-    save_api_key, valid_text,
-)
+from .config import APP_ID, LOGIN_HOME, Store, codex_token, valid_text
 from .desktop import (
     ClipboardError, KDE, WAYLAND, FocusService, KdeShortcut, Paste, PortalShortcut,
     WaylandShortcut, X11Shortcut, copy_text, session_bus,
@@ -48,7 +45,8 @@ class App(Gtk.Application):
         self.store = Store()
         self.window = None
         self.pill = None
-        self.bus = self.focus = self.paste = self.shortcuts = self.tray = None
+        self.bus = self.focus = self.paste = self.shortcuts = self.tray = self.tray_polish = None
+        self._syncing_tray_polish = False
         self.shortcut_label = self.shortcut_error = ""
         self.shortcut_can_hold = False
         self.shortcut_capturing = False
@@ -61,8 +59,11 @@ class App(Gtk.Application):
         self.last_text = ""
         self.live_text = ""
         self.pill_text = ""
+        self.polish_note = ""
+        self.polishing = False
+        self.focus_revision = 0
+        self.paste_requested = False
         self.draft_timer = 0
-        self.key = ""
         self.original = ("", "")
         self.dashboard_recording = False
         self.hands_free = False
@@ -71,23 +72,13 @@ class App(Gtk.Application):
 
     @property
     def ready(self):
-        provider = self.store.settings["provider"]
         try:
-            if provider == "claude":
-                return claude_available(self.store.settings["claude_auth"])
             return bool(self.credential())
         except ValueError:
             return False
 
     def credential(self):
-        provider = self.store.settings["provider"]
-        if provider == "codex":
-            return codex_token(self.store.settings["codex_auth"])
-        if provider == "claude":
-            return claude_token(self.store.settings["claude_auth"])
-        if not self.key:
-            raise ValueError("Add an OpenAI API key in Settings.")
-        return self.key
+        return codex_token(self.store.settings["codex_auth"])
 
     def do_startup(self):
         Gtk.Application.do_startup(self)
@@ -151,8 +142,6 @@ class App(Gtk.Application):
         self.pill = Pill(self.toggle, self.cancel)
         self.window = Window(self)
         self.window.hide()
-        if self.store.settings["provider"] == "openai":
-            self.load_key()
         self.create_tray()
         self.window.refresh_status()
         self.window.refresh_latest()
@@ -190,13 +179,35 @@ class App(Gtk.Application):
         tray.set_status(Indicator.IndicatorStatus.ACTIVE)
         menu = Gtk.Menu()
         for title, handler in [("Open Revoice", self.show_window), ("Start or stop dictation", self.toggle),
-                               ("Cancel dictation", self.cancel), ("Quit Revoice", self.quit)]:
+                               ("Cancel dictation", self.cancel)]:
             item = Gtk.MenuItem(label=title)
             item.connect("activate", lambda _, run=handler: run())
             menu.append(item)
+        polish_item = Gtk.CheckMenuItem(label="AI polish")
+        polish_item.set_active(bool(self.store.settings["polish_enabled"]))
+        polish_item.connect("toggled", self.on_tray_polish_toggled)
+        menu.append(polish_item)
+        self.tray_polish = polish_item
+        quit_item = Gtk.MenuItem(label="Quit Revoice")
+        quit_item.connect("activate", lambda _: self.quit())
+        menu.append(quit_item)
         tray.set_menu(menu)
         menu.show_all()
         self.tray = tray
+
+    def on_tray_polish_toggled(self, item):
+        if self._syncing_tray_polish or not self.window:
+            return
+        self.window.toggle_polish(item.get_active(), open_on_missing=True)
+
+    def sync_tray_polish(self):
+        if self.tray_polish is None:
+            return
+        self._syncing_tray_polish = True
+        try:
+            self.tray_polish.set_active(bool(self.store.settings["polish_enabled"]))
+        finally:
+            self._syncing_tray_polish = False
 
     def register_shortcut(self):
         preferred = self.store.settings["shortcut"]
@@ -238,29 +249,6 @@ class App(Gtk.Application):
     def shortcut_changed(self, shortcut):
         self.store.set("shortcut", shortcut)
 
-    def is_home_active(self):
-        return bool(
-            self.window
-            and self.window.get_visible()
-            and self.window.is_active()
-            and not self.window.settings_layer.get_visible()
-            and self.window.current == "overview"
-        )
-
-    def blocked_without_text_target(self):
-        if self.window and self.window.get_visible() and self.window.is_active():
-            if self.window.settings_layer.get_visible():
-                return True
-            if self.window.current == "overview":
-                return False
-            if self.window.current == "history":
-                return not self.window.search.has_focus()
-        if not self.store.settings["auto_paste"]:
-            return False
-        if self.focus and hasattr(self.focus, "has_text_target"):
-            return not self.focus.has_text_target()
-        return False
-
     def shortcut_press(self, provisional=False):
         if self.shortcut_capturing or self.quitting or self.shortcut_intent:
             return
@@ -270,9 +258,6 @@ class App(Gtk.Application):
             else:
                 self.toggle()
         elif self.state == "idle":
-            if provisional and self.blocked_without_text_target():
-                self.shortcut_intent = "no_target"
-                return
             self.shortcut_started = time.monotonic()
             if self.start(provisional=provisional):
                 self.shortcut_intent = "start"
@@ -289,18 +274,16 @@ class App(Gtk.Application):
 
     def shortcut_release(self):
         intent, self.shortcut_intent = self.shortcut_intent, ""
-        if intent == "no_target":
-            self.complete("Click a text box first to dictate.", error=True)
-        elif intent == "toggle":
+        if intent == "toggle":
             self.toggle()
         elif self.state == "recording" and intent == "start":
-            self.recording.confirm()
             remaining = DOUBLE_PRESS_SECONDS - (time.monotonic() - self.shortcut_started)
             if remaining > 0:
                 self.shortcut_timer = GLib.timeout_add(max(1, round(remaining * 1000)), self.finish_shortcut_tap)
             else:
                 self.stop()
         elif self.state == "recording" and intent == "lock":
+            self.recording.confirm()
             self.hands_free = True
             self.update_pill()
             self.window.feedback("Hands-free recording. Tap your shortcut to stop.")
@@ -324,35 +307,12 @@ class App(Gtk.Application):
         if discard:
             self.cancel()
 
-    def load_key(self):
-        try:
-            self.key = api_key()
-        except (OSError, subprocess.SubprocessError):
-            self.key = ""
-
-    def update_key(self, key):
-        try:
-            save_api_key(key)
-        except (OSError, subprocess.SubprocessError):
-            return "The desktop keyring couldn’t save the key. Unlock your keyring and retry."
-        self.key = key
-        return ""
-
     def start_login(self):
         return self.launch_cli(
             "codex", ["login"], f"CODEX_HOME={LOGIN_HOME}", LOGIN_HOME / "auth.json", codex_token, "codex_auth",
             "Install the Codex CLI, then use Sign in with Codex.",
             "Open a terminal, run codex login and connect the existing sign-in here.",
             "Connected via Codex.",
-        )
-
-    def start_claude_login(self):
-        return self.launch_cli(
-            "claude", [], f"CLAUDE_CONFIG_DIR={CLAUDE_LOGIN_HOME}", CLAUDE_LOGIN_HOME / ".credentials.json",
-            claude_token, "claude_auth",
-            "Install the Claude Code CLI, then use Sign in with Claude.",
-            "Open a terminal, run claude, and sign in from /login.",
-            "Connected via Claude.",
         )
 
     def launch_cli(self, program, args, environment, watched, reader, setting, missing, no_terminal, success):
@@ -404,18 +364,10 @@ class App(Gtk.Application):
             return time.monotonic() < deadline
 
         GLib.timeout_add_seconds(1, refresh)
-        if program == "claude":
-            return "Finish signing in with Claude in the terminal. If it asks, run /login. Revoice connects automatically."
         return "Finish signing in in the terminal or browser. Revoice updates automatically."
 
     def start(self, dashboard=False, provisional=False):
         if self.quitting or (self.focus and self.focus.locked):
-            return False
-        if not dashboard and self.is_home_active():
-            dashboard = True
-        if not dashboard and self.blocked_without_text_target():
-            if not provisional:
-                self.complete("Click a text box first to dictate.", error=True)
             return False
         try:
             credential = self.credential()
@@ -423,20 +375,22 @@ class App(Gtk.Application):
             self.complete(str(error), error=True)
             return False
         self.original = self.focus.window if self.focus else ("", "")
-        self.dashboard_recording = dashboard
+        # Only the field focused at shortcut time may receive the result.
+        self.focus_revision = getattr(self.focus, "revision", 0)
+        self.dashboard_recording = dashboard or (self.window.get_visible() and self.window.is_active())
+        self.paste_requested = (
+            self.store.settings["auto_paste"] and not self.dashboard_recording
+            and self.focus is not None and self.focus.has_text_target()
+        )
         self.generation += 1
         generation = self.generation
         def emit(kind, *values):
             GLib.idle_add(self.handle, generation, kind, values)
-        provider = self.store.settings["provider"]
         codex_auth = self.store.settings["codex_auth"]
-        claude_auth = self.store.settings["claude_auth"]
+
         def refresh_credential():
-            if provider == "codex":
-                return codex_token(codex_auth)
-            if provider == "claude":
-                return claude_token(claude_auth)
-            return credential
+            return codex_token(codex_auth) if codex_auth else credential
+
         self.recording = Recording(self.store.settings, credential, emit, refresh_credential=refresh_credential)
         try:
             self.recording.start(provisional=provisional)
@@ -446,6 +400,8 @@ class App(Gtk.Application):
             return False
         self.live_text = ""
         self.pill_text = ""
+        self.polish_note = ""
+        self.polishing = False
         self.clear_draft_timer()
         self.state = "recording"
         self.update_pill()
@@ -482,6 +438,8 @@ class App(Gtk.Application):
         self.clear_draft_timer()
         self.live_text = ""
         self.pill_text = ""
+        self.polish_note = ""
+        self.polishing = False
         self.hands_free = False
         self.state = "idle"
         if self.pill:
@@ -528,18 +486,26 @@ class App(Gtk.Application):
                 self.keep_transcript(values[1], values[2])
                 message += " The partial transcript is available to copy."
             self.complete(message, error=True)
+        elif kind == "polishing":
+            self.polishing = True
+            self.update_pill()
+            self.window.feedback("Polishing text…")
         elif kind == "result":
             timer = getattr(self, "draft_timer", 0)
             if timer:
                 GLib.source_remove(timer)
             self.draft_timer = 0
-            text, duration = values
+            self.polishing = False
+            text, duration = values[:2]
+            original, warning = values[2:] or (None, "")
+            self.polish_note = f"Using original. {warning} " if warning else ""
             self.pill_text = text
             self.live_text = ""
             self.recording = None
-            self.keep_transcript(text, duration)
-            if self.dashboard_recording or not self.store.settings["auto_paste"]:
-                self.complete("Transcript ready." + self.library_note())
+            self.keep_transcript(text, duration, original)
+            if (not self.paste_requested or not self.store.settings["auto_paste"]
+                    or self.focus_revision != getattr(self.focus, "revision", 0)):
+                self.complete(self.polish_note + "Transcript ready." + self.library_note())
             elif not self.paste:
                 self.paste_complete(generation, "Automatic paste unavailable. Transcript ready to copy.")
             else:
@@ -547,7 +513,8 @@ class App(Gtk.Application):
                 self.update_pill()
                 self.paste.insert(text, self.original, self.store.settings["paste_key"],
                                   lambda error: self.paste_complete(generation, error),
-                                  lambda: generation == self.generation)
+                                  lambda: generation == self.generation and
+                                  self.focus_revision == getattr(self.focus, "revision", 0))
         return False
 
     def clear_draft_timer(self):
@@ -556,11 +523,12 @@ class App(Gtk.Application):
             GLib.source_remove(timer)
         self.draft_timer = 0
 
-    def keep_transcript(self, text, duration):
+    def keep_transcript(self, text, duration, original=None):
         self.last_text = text
+        self.window.draft_cleared = False
         self.window.draft_revision += 1
         try:
-            self.store.add(text, duration)
+            self.store.add(text, duration, original=original)
         except OSError:
             LOG.warning("Could not write the transcript history.")
         self.window.refresh_latest()
@@ -572,7 +540,7 @@ class App(Gtk.Application):
 
     def paste_complete(self, generation, error):
         if generation == self.generation:
-            message = error or "Paste sent."
+            message = self.polish_note + (error or "Paste sent.")
             if self.store.settings["save_history"] and "library" not in message.casefold():
                 message += self.library_note()
             self.complete(message, error=bool(error))
@@ -580,6 +548,7 @@ class App(Gtk.Application):
 
     def complete(self, message, error=False):
         self.state = "idle"
+        self.polishing = False
         self.clear_shortcut_gesture()
         self.hands_free = False
         self.pill_text = ""
@@ -608,6 +577,7 @@ class App(Gtk.Application):
             text = self.live_text or self.pill_text
         self.pill.update(
             state, self.hands_free,
+            polishing=getattr(self, "polishing", False),
             waveform=settings.get("waveform", "bars"),
             pill_size=settings.get("pill_size", "compact"),
             live=live,

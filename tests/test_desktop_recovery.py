@@ -178,6 +178,36 @@ class DesktopRecoveryTests(unittest.TestCase):
         self.assertEqual(shortcut.shortcut, "Ctrl+J")
         self.assertEqual(shortcut.external.call_args_list[-1].args, ("Ctrl+J",))
 
+    def test_shortcut_saves_even_without_a_target_and_never_redirects_paste(self):
+        for target, changed, enabled in ((False, False, True), (True, True, True), (True, False, False),
+                                         (True, False, True)):
+            with self.subTest(target=target, changed=changed, enabled=enabled):
+                focus = Mock(locked=False, window=("win", "editor"), revision=2)
+                focus.has_text_target.return_value = target
+                app = SimpleNamespace(
+                    quitting=False, focus=focus, generation=0, credential=lambda: "token",
+                    window=Mock(draft_revision=0, draft_cleared=True), paste=Mock(), complete=Mock(),
+                    store=Mock(settings=dict(config.DEFAULTS, auto_paste=enabled)),
+                    update_pill=Mock(), clear_draft_timer=Mock(), library_note=lambda: "",
+                    state="idle", shortcut_capturing=False, shortcut_intent="", shortcut_can_hold=True,
+                )
+                app.window.get_visible.return_value = False
+                app.start = lambda **kw: revoice.App.start(app, **kw)
+                app.keep_transcript = lambda *args: revoice.App.keep_transcript(app, *args)
+                with patch.object(revoice, "Recording") as recording:
+                    revoice.App.shortcut_press(app, provisional=True)
+                    recording.return_value.start.assert_called_once_with(provisional=True)
+                self.assertEqual(app.state, "recording")
+                self.assertFalse(app.dashboard_recording)
+                focus.has_text_target.return_value = True
+                if changed:
+                    focus.revision += 1
+                revoice.App.handle(app, 1, "result", ("New text", 1, "Raw text", ""))
+                self.assertEqual(app.last_text, "New text")
+                self.assertFalse(app.window.draft_cleared)
+                app.store.add.assert_called_once_with("New text", 1, original="Raw text")
+                self.assertEqual(app.paste.insert.called, enabled and target and not changed)
+
     def test_partial_transcript_is_kept_with_an_error_without_auto_paste(self):
         app = SimpleNamespace(
             generation=1, recording=Mock(), keep_transcript=Mock(), complete=Mock(), paste=Mock(),
@@ -356,3 +386,79 @@ class DesktopRecoveryTests(unittest.TestCase):
             # Switching to desktop (empty token) clears editable state and blocks
             focus.Changed("", "")
             self.assertFalse(focus.has_text_target())
+
+    def test_a11y_blur_shell_and_container_events_do_not_break_paste_target(self):
+        focus = object.__new__(desktop.FocusService)
+        focus._window = ("win-1", "antigravity")
+        focus._last_real_window = "win-1"
+        focus._focus_identity = None
+        focus.editable = True
+        focus.revision = 1
+        focus._editable_roles = frozenset({10})
+        focus._non_editable_roles = frozenset({20})
+        focus._editable_state = 99
+
+        def make_source(pid, app_name, role, name="", editable=False, parent=None):
+            app = SimpleNamespace(get_process_id=lambda: pid, get_name=lambda: app_name)
+            states = SimpleNamespace(contains=lambda state: editable and state == 99)
+            return SimpleNamespace(
+                get_application=lambda: app,
+                get_role=lambda: role,
+                get_state_set=lambda: states,
+                get_name=lambda: name,
+                get_parent=lambda: parent,
+            )
+
+        # 1. Blur (detail1=0) must never clobber editable or bump revision.
+        blur_event = SimpleNamespace(detail1=0, source=make_source(4242, "chrome", 20, "Tab"))
+        focus._on_a11y_focus(blur_event)
+        self.assertIs(focus.editable, True)
+        self.assertEqual(focus.revision, 1)
+
+        # 2. Shell / WebKitWebProcess events must be ignored.
+        pill_event = SimpleNamespace(detail1=1, source=make_source(9999, "WebKitWebProcess", 20, "Cancel"))
+        focus._on_a11y_focus(pill_event)
+        self.assertIs(focus.editable, True)
+        self.assertEqual(focus.revision, 1)
+
+        # 3. Ancestor STATE_EDITABLE detects rich-text/contenteditable child nodes.
+        editable_parent = make_source(4242, "antigravity", 30, "Prompt", editable=True)
+        child_para = make_source(4242, "antigravity", 31, "Paragraph", editable=False, parent=editable_parent)
+        focus._on_a11y_focus(SimpleNamespace(detail1=1, source=child_para))
+        self.assertIs(focus.editable, True)
+        self.assertEqual(focus.revision, 1)
+
+        # Repeated focus on the same widget does not bump revision.
+        focus._on_a11y_focus(SimpleNamespace(detail1=1, source=child_para))
+        self.assertEqual(focus.revision, 1)
+
+        # 4. Ambiguous container role (e.g. Electron PANEL/DOCUMENT_WEB) yields unknown (None), still pasteable.
+        container = make_source(4242, "antigravity", 30, "Document", editable=False)
+        focus._on_a11y_focus(SimpleNamespace(detail1=1, source=container))
+        self.assertIsNone(focus.editable)
+        self.assertEqual(focus.revision, 1)
+        with patch.object(desktop, "KDE", True):
+            self.assertTrue(focus.has_text_target())
+
+        # 5. Confirmed non-editable control sets editable=False and bumps revision.
+        button = make_source(4242, "antigravity", 20, "Submit", editable=False)
+        focus._on_a11y_focus(SimpleNamespace(detail1=1, source=button))
+        self.assertIs(focus.editable, False)
+        self.assertEqual(focus.revision, 2)
+
+        # 6. Transient empty window blip does not bump revision, but switching to another window does.
+        focus.Changed("", "")
+        self.assertEqual(focus.revision, 2)
+        focus.Changed("win-1", "antigravity")
+        self.assertEqual(focus.revision, 2)
+        focus.Changed("win-2", "firefox")
+        self.assertEqual(focus.revision, 3)
+
+    def test_read_wayland_clipboard_trims_excess_formats_instead_of_failing(self):
+        mimes = ["text/plain;charset=utf-8", "text/html", *(f"application/x-custom-{i}" for i in range(20))]
+        with patch.object(desktop, "wayland_types", return_value=mimes), \
+             patch.object(desktop.subprocess, "run", return_value=SimpleNamespace(stdout=b"ok")):
+            entries = desktop.read_wayland_clipboard()
+        self.assertEqual(len(entries), 16)
+        self.assertEqual(entries[0][0], "text/plain;charset=utf-8")
+        self.assertEqual(entries[1][0], "text/html")

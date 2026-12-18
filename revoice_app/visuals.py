@@ -549,6 +549,7 @@ class Pill(Gtk.Window):
         self.energy = self.smoothed = 0.0
         self.hands_free = False
         self.look = {}
+        self.polishing = False
         self._size = pill_window("compact", False)
         self.toggle, self.cancel = toggle, cancel
         self.area = LocalView("pill", self.on_action, transparent=True)
@@ -651,6 +652,7 @@ class Pill(Gtk.Window):
         prev_pos = self.look.get("position")
         self.state = state
         self.hands_free = hands_free
+        self.polishing = bool(look.get("polishing", False)) and state == "processing"
         for key in ("waveform", "live", "text", "paper", "surface", "position", "accent", "ink", "sheet", "pill_size"):
             if key in look:
                 self.look[key] = look[key]
@@ -692,6 +694,7 @@ class Pill(Gtk.Window):
             "listening": self.state == "recording",
             "active": self.state != "idle",
             "handsFree": self.hands_free,
+            "polishing": self.polishing,
             "level": self.smoothed,
             "reducedMotion": not self.get_settings().props.gtk_enable_animations,
             "waveform": self.look.get("waveform", "bars"),

@@ -76,6 +76,7 @@ class TestRecording:
 class DesktopTest(revoice.App):
     def __init__(self, keyboard, original_shortcut="Ctrl+Super"):
         super().__init__()
+        self.store.settings["auto_paste"] = True
         self.keyboard = keyboard
         self.original_shortcut = original_shortcut
         self.targets = []

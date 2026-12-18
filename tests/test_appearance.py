@@ -113,7 +113,7 @@ class AppearanceTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"), "no display")
 class SettingsWindowTests(unittest.TestCase):
-    def test_speech_page_shows_both_sign_in_buttons(self):
+    def test_speech_page_only_offers_codex(self):
         import gi
 
         gi.require_version("Gtk", "3.0")
@@ -148,14 +148,13 @@ class SettingsWindowTests(unittest.TestCase):
 
             collect(window)
             self.assertIn("Sign in with Codex", labels)
-            self.assertIn("Sign in with Claude", labels)
+            self.assertNotIn("Sign in with Claude", labels)
             self.assertIn("Appearance", labels)
             self.assertEqual(window.settings_pages.get_visible_child_name(), "speech")
             self.assertNotIn("claude", window.settings_nav)
             codex = window.accounts["codex"]
-            claude = window.accounts["claude"]
+            self.assertEqual(list(window.accounts), ["codex"])
             self.assertTrue(codex.sign.get_visible())
-            self.assertTrue(claude.sign.get_visible())
             self.assertTrue(codex.badge.get_visible())
             window.choose_appearance("accent", "sea")
             self.assertEqual(app.store.settings["accent"], "sea")

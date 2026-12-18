@@ -55,6 +55,6 @@ Recommends: pulseaudio-utils, libxi6, libxtst6, xclip | xsel, wl-clipboard, gir1
 Description: Global voice typing for Linux
  Revoice provides configurable desktop shortcuts, a floating dictation pill,
  text insertion, and transcript history across Linux desktops (X11 and Wayland).
- It supports Codex, Claude, and OpenAI transcription.
+ It supports Codex transcription and optional AI text editing.
 CONTROL
 dpkg-deb --root-owner-group --build "$revoice_stage" "dist/revoice_${revoice_version}_${revoice_arch}.deb"
