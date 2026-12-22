@@ -8,7 +8,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 
 if __name__ == "__main__":
     if "--help" in sys.argv or "-h" in sys.argv:
@@ -78,6 +78,20 @@ class App(Gtk.Application):
             return False
 
     def credential(self):
+        if self.store.settings.get("provider") == "agy":
+            from .agy import executable
+            if not self.store.settings.get("agy_connected"):
+                raise ValueError("Connect Antigravity in Settings → Accounts.")
+            return executable()
+        if self.store.settings.get("provider") == "google":
+            from .google_auth import selected
+            return selected(self.store.settings)
+        if self.store.settings.get("provider") == "gemini":
+            from .polish import gemini_key
+            key = gemini_key()
+            if not key:
+                raise ValueError("Add a Gemini API key in Settings → Accounts.")
+            return key
         return codex_token(self.store.settings["codex_auth"])
 
     def do_startup(self):

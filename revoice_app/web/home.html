@@ -29,6 +29,11 @@
   </header>
 
   <section id="recorder" aria-label="Voice recorder">
+    <div id="modes" role="group" aria-label="Dictation style" hidden>
+      <button data-mode="verbatim" title="Keep fillers, repetitions and corrections">Verbatim</button>
+      <button data-mode="natural" title="Remove fillers and keep your final corrections">Natural</button>
+      <button data-mode="professional" title="Refine sentences and organize lists">Professional</button>
+    </div>
     <button id="record" type="button">
       <span class="meter" aria-hidden="true">
         <span class="wave" id="left"></span>
@@ -259,10 +264,10 @@ function renderRecorder(state) {
   $('#stop').toggleAttribute('hidden', !recording);
   $('#cancel').toggleAttribute('hidden', !processing);
   $('#status').textContent = recording ? 'Stop recording' : processing ? 'Cancel dictation' :
-    state.ready ? 'Start recording' : 'Connect Codex';
+    state.ready ? 'Start recording' : 'Connect ' + state.provider;
   $('#timer').hidden = $('#discard').hidden = !recording;
-  $('#info').textContent = processing ? 'Finishing transcript…' : busy ? '' :
-    !state.ready ? 'Connect Codex in Settings to start dictating.' : '';
+  $('#info').textContent = processing ? (state.polishing ? 'Polishing text…' : 'Transcribing with ' + state.provider + '…') : busy ? '' :
+    !state.ready ? 'Choose a provider in Settings → Accounts.' : '';
   const shortcut = $('#shortcut');
   shortcut.hidden = busy || !state.ready;
   if (!shortcut.hidden) {
@@ -283,7 +288,17 @@ function renderRecorder(state) {
   }
 }
 
+$('#modes').addEventListener('click', event => {
+  const mode = event.target.dataset.mode;
+  if (mode) send('mode', mode);
+});
+
 window.renderState = state => {
+  $('#modes').hidden = !['Gemini', 'Antigravity'].includes(state.provider);
+  for (const button of $('#modes').children) {
+    button.disabled = state.state !== 'idle';
+    button.setAttribute('aria-pressed', String(button.dataset.mode === state.mode));
+  }
   applyLook(state.appearance);
   reducedMotion = state.reducedMotion || matchMedia('(prefers-reduced-motion: reduce)').matches;
   document.body.classList.toggle('reduced', reducedMotion);
@@ -296,12 +311,12 @@ window.renderState = state => {
     const on = !!state.polish;
     polishBtn.disabled = busy;
     polishBtn.setAttribute('aria-pressed', String(on));
-    $('#polish-label').textContent = on ? 'AI polish' : 'Codex only';
+    $('#polish-label').textContent = on ? 'AI polish' : state.provider + ' only';
     const provider = state.polishProvider || 'AI polish';
     const model = state.polishModel ? ` · ${state.polishModel}` : '';
     polishBtn.title = on
-      ? `AI polish on (${provider}${model}). Click for Codex transcription only.`
-      : 'Using Codex transcription only (no API key calls). Click to enable AI polish.';
+      ? `AI polish on (${provider}${model}). Click to skip the extra editing step.`
+      : 'Click to edit the transcript with a separate AI request.';
   }
   transcript.readOnly = busy;
   transcript.placeholder = busy ? (state.state === 'recording' ? 'Listening…' : 'Transcribing…') :

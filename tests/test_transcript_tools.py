@@ -96,6 +96,35 @@ class EditorTests(unittest.TestCase):
         self.wait(lambda: result)
         return result[0]
 
+    def test_antigravity_login_selects_provider(self):
+        from gi.repository import Gtk
+
+        def widgets(node):
+            yield node
+            if isinstance(node, Gtk.Container):
+                for child in node.get_children():
+                    yield from widgets(child)
+
+        connect = next(widget.get_parent().get_parent() for widget in widgets(self.win)
+                       if isinstance(widget, Gtk.Label) and widget.get_text() == "Connect Antigravity")
+        with patch("revoice_app.ui.agy.login", return_value={"provider": "agy", "agy_connected": True}):
+            connect.clicked()
+            self.wait(lambda: self.app.store.settings["provider"] == "agy")
+        self.assertEqual(self.win.provider_combo.get_active_id(), "agy")
+        self.assertEqual(self.js("$('#modes').hidden"), "false")
+
+    def test_gemini_style_controls(self):
+        self.win.provider_combo.set_active_id("gemini", notify=True)
+        self.assertEqual(self.js("$('#modes').hidden"), "false")
+        self.js("$('#modes button').click()")
+        self.wait(lambda: self.app.store.settings["gemini_mode"] == "verbatim")
+        self.app.state = "recording"
+        self.win.refresh_home()
+        self.assertEqual(self.js("$('#modes button').disabled"), "true")
+        self.app.state = "idle"
+        self.win.provider_combo.set_active_id("codex", notify=True)
+        self.assertEqual(self.js("$('#modes').hidden"), "true")
+
     def test_polish_provider_and_effort_are_selectable(self):
         from gi.repository import Gtk
         def descendants(node):

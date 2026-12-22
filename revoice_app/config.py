@@ -10,7 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 APP_ID = "io.github.revoice.Revoice"
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "revoice"
 DATA = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local/share")) / "revoice"
 SETTINGS = CONFIG / "settings.json"
@@ -18,14 +18,16 @@ HISTORY = DATA / "history.json"
 LOGIN_HOME = DATA / "codex"
 CLAUDE_LOGIN_HOME = DATA / "claude"
 HISTORY_DAYS = 3
-PROVIDERS = ("codex",)
-PROVIDER_NAMES = {"codex": "Codex", "claude": "Claude", "openai": "OpenAI"}
+PROVIDERS = ("codex", "gemini", "google", "agy")
+MODES = {"natural": "Natural", "verbatim": "Verbatim", "professional": "Professional"}
+PROVIDER_NAMES = {"agy": "Antigravity", "google": "Gemini", "gemini": "Gemini", "codex": "Codex", "claude": "Claude", "openai": "OpenAI"}
 CLAUDE_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
 CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 DEFAULTS = {
     "shortcut": "Ctrl+Super", "hold": True, "provider": "codex", "codex_auth": "", "claude_auth": "",
     "auto_paste": True, "paste_key": "auto",
-    "device": "", "language": "", "save_history": True,
+    "agy_connected": False, "google_project": "", "google_account": "",
+    "gemini_mode": "natural", "device": "", "language": "", "save_history": True,
     "tone": "snow", "accent": "violet", "text_size": "regular", "corners": "soft",
     "waveform": "bars", "pill_size": "compact", "live_pill": False, "pill_surface": "charcoal",
     "pill_position": "bottom", "border_style": "subtle",
@@ -87,7 +89,7 @@ class Store:
             READING_FACES, TEXT_SIZES, TONES, WAVEFORMS,
         )
         for key, choices in (
-            ("provider", PROVIDERS), ("paste_key", ("auto", "regular", "terminal")),
+            ("provider", PROVIDERS), ("gemini_mode", MODES), ("paste_key", ("auto", "regular", "terminal")),
             ("tone", TONES), ("accent", ACCENTS),
             ("text_size", TEXT_SIZES), ("corners", CORNERS),
             ("waveform", WAVEFORMS),
@@ -185,6 +187,12 @@ def api_key():
 
 
 def connection_label(provider, ready):
+    if provider == "agy":
+        return "Using Antigravity CLI" if ready else "Connect Antigravity CLI"
+    if provider == "google":
+        return "Gemini via Google" if ready else "Sign in with Google"
+    if provider == "gemini":
+        return "Gemini API key set" if ready else "Add a Gemini API key"
     name = PROVIDER_NAMES.get(provider, "Codex")
     return f"Connected via {name}" if ready else f"Sign in to {name}"
 

@@ -4,12 +4,13 @@ import os
 import queue
 import shutil
 import subprocess
+import threading
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import polish
-from .config import Store, codex_token, connection_label
+from . import agy, google_auth, polish
+from .config import MODES, Store, codex_token, connection_label
 from .speech import SpeechError, clean_transcript
 from .windows_audio import WindowsRecording
 from .windows_desktop import WindowsDesktop, single_instance
@@ -71,8 +72,20 @@ class Dashboard:
 
         connection = ttk.Frame(main)
         connection.pack(fill="x", pady=16)
-        ttk.Button(connection, text="Sign in with Codex", command=self.sign_codex).pack(side="left", padx=(0, 8))
-        ttk.Button(connection, text="Choose profile…", command=self.choose_profile).pack(side="left")
+        self.provider = ttk.Combobox(connection, values=["Codex", "Agy", "Google", "Gemini"], state="readonly", width=10)
+        self.provider.set(self.store.settings["provider"].title())
+        self.provider.pack(side="left", padx=(0, 8))
+        self.provider.bind("<<ComboboxSelected>>", self.change_provider)
+        self.codex_controls = ttk.Frame(connection)
+        ttk.Button(self.codex_controls, text="Sign in with Codex", command=self.sign_codex).pack(side="left", padx=(0, 8))
+        ttk.Button(self.codex_controls, text="Choose profile…", command=self.choose_profile).pack(side="left")
+        self.gemini_controls = ttk.Frame(connection)
+        self.auth_button = ttk.Button(self.gemini_controls)
+        self.auth_button.pack(side="left")
+        mode = ttk.Combobox(self.gemini_controls, values=list(MODES.values()), state="readonly", width=14)
+        mode.set(MODES[self.store.settings["gemini_mode"]])
+        mode.pack(side="left", padx=8)
+        mode.bind("<<ComboboxSelected>>", lambda _: self.save_setting("gemini_mode", mode.get().lower()))
         self.update_connection()
 
         controls = ttk.Frame(main, padding=18, style="Recorder.TFrame")
@@ -117,7 +130,66 @@ class Dashboard:
         if self.store.history:
             self.display(self.store.history[0]["text"])
 
+    def change_provider(self, _event):
+        if not self.save_setting("provider", self.provider.get().lower()):
+            self.provider.set(self.store.settings["provider"].title())
+        self.update_connection()
+
+    def google_login(self):
+        self.in_dialog = True
+        project = "" if self.store.settings["provider"] == "agy" else simpledialog.askstring("Sign in with Google",
+            "Enter a Cloud project ID with the Gemini API enabled.\nGoogle receives your audio. API charges may apply.",
+            initialvalue=self.store.settings["google_project"], parent=self.root)
+        if project is None:
+            self.in_dialog = False
+            return
+        self.provider.configure(state="disabled")
+        self.auth_button.configure(state="disabled")
+        self.status.set("Finish Google sign-in in your browser.")
+
+        use_agy = self.store.settings["provider"] == "agy"
+
+        def authorize():
+            try:
+                values = agy.login() if use_agy else google_auth.login(project.strip())
+                self.events.put(("google", values, ""))
+            except ValueError as error:
+                self.events.put(("google", None, str(error)))
+
+        threading.Thread(target=authorize, daemon=True).start()
+
+    def set_gemini_key(self):
+        self.in_dialog = True
+        try:
+            key = simpledialog.askstring("Gemini API key",
+                "Google receives your audio. API charges may apply.\n"
+                "Shared with Gemini AI polish for this session. Leave blank to remove.",
+                show="*", parent=self.root)
+            if key is not None:
+                polish.gemini_key(key.strip())
+                self.update_connection()
+        finally:
+            self.in_dialog = False
+
     def update_connection(self):
+        self.codex_controls.pack_forget()
+        self.gemini_controls.pack_forget()
+        if self.store.settings["provider"] == "agy":
+            self.gemini_controls.pack(side="left")
+            self.auth_button.configure(text="Connect Antigravity", command=self.google_login)
+            self.connection_label.configure(text="Antigravity CLI" if self.store.settings["agy_connected"] else "Connect agy")
+            return
+        if self.store.settings["provider"] == "google":
+            self.gemini_controls.pack(side="left")
+            self.auth_button.configure(text="Sign in with Google", command=self.google_login)
+            self.connection_label.configure(text="Gemini via Google" if self.store.settings["google_account"] else "Sign in to Gemini")
+            return
+        if self.store.settings["provider"] == "gemini":
+            self.auth_button.configure(text="Gemini API key…", command=self.set_gemini_key)
+            self.gemini_controls.pack(side="left")
+            self.connection_label.configure(text="Gemini key set" if polish.gemini_key() else "Add Gemini key")
+            return
+        self.codex_controls.pack(side="left")
         ready = bool(self.profile.get())
         self.connection_label.configure(text=connection_label("codex", ready) if ready else "")
 
@@ -183,6 +255,7 @@ class Dashboard:
             try:
                 polish.prepare(values, key.get().strip())
                 self.store.update(values)
+                self.update_connection()
             except (OSError, ValueError) as error:
                 messagebox.showerror("AI polish", str(error), parent=dialog)
                 return
@@ -312,7 +385,18 @@ class Dashboard:
             return
         if self.state == "idle":
             try:
-                key = codex_token(self.profile.get())
+                if self.store.settings["provider"] == "agy":
+                    if not self.store.settings["agy_connected"]:
+                        raise ValueError("Connect Antigravity first.")
+                    key = agy.executable()
+                elif self.store.settings["provider"] == "google":
+                    key = google_auth.selected(self.store.settings)
+                elif self.store.settings["provider"] == "gemini":
+                    key = polish.gemini_key()
+                    if not key:
+                        raise ValueError("Add a Gemini API key for this session.")
+                else:
+                    key = codex_token(self.profile.get())
                 self.generation += 1
                 generation = self.generation
                 recording = self.recording_factory(
@@ -362,6 +446,18 @@ class Dashboard:
                 self.toggle()
             elif kind == "shortcut":
                 self.shortcut.set(values[0])
+            elif kind == "google":
+                self.in_dialog = False
+                self.provider.configure(state="readonly")
+                self.auth_button.configure(state="normal")
+                settings, error = values
+                if settings:
+                    try:
+                        self.store.update(settings)
+                    except OSError:
+                        error = "Couldn’t save the Google account selection."
+                self.status.set(error or "Google sign-in complete.")
+                self.update_connection()
             elif kind == "speech":
                 self.finish(*values)
         self.poll_timer = self.root.after(35, self.poll)

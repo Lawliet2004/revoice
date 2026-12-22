@@ -8,14 +8,14 @@ from types import SimpleNamespace
 
 from gi.repository import Gdk, GLib, Gtk, Pango
 
-from . import polish
+from . import agy, google_auth, polish
 from .appearance import (
     ACCENTS, ACCENT_LABELS, ACCOUNTS, APPEARANCE_PRESETS, DARK_TONES_ORDERED, LIGHT_TONES,
     PAPER as THEMES, TONE_LABELS, account_view, accent_rgb, border_style, icon_rgb, is_dark,
     listening, pill_position, reading, resolved, stylesheet, surface_rgb, tone_preview_colors, web_appearance,
 )
 from .config import (
-    DEFAULTS, HISTORY_DAYS, VERSION, candidate_logins,
+    DEFAULTS, MODES, PROVIDER_NAMES, HISTORY_DAYS, VERSION, candidate_logins,
     codex_token, connection_label, kept_until,
 )
 from .desktop import KDE, MODIFIER_ORDER, MODIFIERS, NAMED_KEYS, WAYLAND, X11_KEYSYMS, shortcut_backend_name, sources
@@ -582,6 +582,9 @@ class Window(Gtk.ApplicationWindow):
         elif action == "copy" and isinstance(value, str) and value.strip():
             if self.app.copy(value):
                 self.home.evaluate_javascript("window.copyConfirmed()", -1)
+        elif action == "mode" and isinstance(value, str) and value in MODES and self.app.state == "idle":
+            if self.save("gemini_mode", value):
+                self.refresh_home()
         elif action == "language" and isinstance(value, str):
             self.language_combo.set_active_id(value, notify=True)
         elif action == "polish" and isinstance(value, bool):
@@ -613,6 +616,9 @@ class Window(Gtk.ApplicationWindow):
             "appearance": web_appearance(self.store.settings),
             "language": self.store.settings["language"],
             "languages": self.desktop_languages,
+            "provider": PROVIDER_NAMES[self.store.settings["provider"]],
+            "mode": self.store.settings["gemini_mode"],
+            "polishing": getattr(self.app, "polishing", False),
             "polish": bool(self.store.settings["polish_enabled"]),
             "polishProvider": polish.PROVIDERS[self.store.settings["polish_provider"]][0],
             "polishModel": self.store.settings["polish_model"],
@@ -800,10 +806,106 @@ class Window(Gtk.ApplicationWindow):
         # Accounts
         page = self.settings_page(
             "speech", "Accounts",
-            "Codex transcribes your voice. Set up optional text editing in AI polish.",
+            "Choose where to send your next recording.",
         )
         self.accounts = {}
         cards = box(spacing=12)
+        providers = group()
+        self.provider_combo = self.combo([("codex", "Codex"), ("agy", "Antigravity CLI"), ("google", "Gemini · Cloud"), ("gemini", "Gemini · API key")], "provider", self.refresh_status)
+        row(providers, "Transcription", "Codex sends audio to OpenAI. Gemini sends audio to Google and may incur API charges.",
+            self.provider_combo, "mic")
+        project = Gtk.Entry(placeholder_text="Cloud project ID", width_chars=17)
+        project.get_accessible().set_name("Google Cloud project ID")
+        project.set_text(self.store.settings["google_project"])
+        google_controls = box(False, 6)
+
+        def google_detail():
+            account = self.store.settings["google_account"]
+            return account or "Enable the Gemini API in your Cloud project. No API key required."
+
+        def connect_google(_, use_agy=False):
+            project_id = project.get_text().strip()
+            agy_button.set_sensitive(False)
+            google_controls.set_sensitive(False)
+            self.provider_combo.set_sensitive(False)
+            self.feedback("Finish signing in with Google in your browser.")
+
+            def finish(values, error):
+                agy_button.set_sensitive(True)
+                google_controls.set_sensitive(True)
+                self.provider_combo.set_sensitive(True)
+                if error:
+                    self.feedback(error, error=True)
+                    return False
+                try:
+                    self.store.update(values)
+                except OSError:
+                    self.feedback("Couldn’t save the Google account selection.", error=True)
+                    return False
+                self.provider_combo.set_active_id(values["provider"])
+                google_note.set_text(google_detail())
+                self.refresh_status()
+                self.feedback("Antigravity connected." if use_agy else "Google sign-in complete. Gemini is selected.")
+                return False
+
+            def authorize():
+                try:
+                    values = agy.login() if use_agy else google_auth.login(project_id)
+                except ValueError as error:
+                    GLib.idle_add(finish, None, str(error))
+                else:
+                    GLib.idle_add(finish, values, "")
+
+            threading.Thread(target=authorize, daemon=True).start()
+
+        agy_button = button("Connect Antigravity", lambda btn: connect_google(btn, True))
+        row(providers, "Antigravity CLI", "Use your agy login without an API key or Cloud project. Audio goes to Antigravity and may appear in CLI history.", agy_button)
+        google_controls.pack_start(project, True, True, 0)
+        google_controls.pack_start(button("Sign in with Google", connect_google), False, False, 0)
+        project.connect("activate", connect_google)
+        google_note = row(providers, "Google Cloud", google_detail(), google_controls)
+        key = Gtk.Entry(visibility=False, placeholder_text="Gemini API key")
+        key.set_input_purpose(Gtk.InputPurpose.PASSWORD)
+        key.get_accessible().set_name("Gemini API key")
+        key.set_width_chars(15)
+
+        def save_key(_, remove=False):
+            value = "" if remove else key.get_text().strip()
+            if not remove and (not value or not value.isascii() or not value.isprintable()):
+                self.feedback("Enter a valid Gemini API key.", error=True)
+                return
+            controls.set_sensitive(False)
+
+            def finish(error):
+                controls.set_sensitive(True)
+                if error:
+                    self.feedback(error, error=True)
+                    return False
+                key.set_text("")
+                self.refresh_status()
+                self.check_polish_key()
+                message = "Gemini key saved for this session." if polish.session_only() else "Gemini key saved."
+                self.feedback("Gemini key removed." if remove else message)
+                return False
+
+            def update():
+                try:
+                    polish.gemini_key(value)
+                except ValueError as error:
+                    GLib.idle_add(finish, str(error))
+                else:
+                    GLib.idle_add(finish, "")
+
+            threading.Thread(target=update, daemon=True).start()
+
+        controls = box(False, 6)
+        controls.pack_start(key, True, True, 0)
+        controls.pack_start(button("Save", save_key), False, False, 0)
+        controls.pack_start(button("Remove", lambda btn: save_key(btn, True)), False, False, 0)
+        key.connect("activate", save_key)
+        storage = "This session only." if polish.session_only() else "Saved in your keyring."
+        row(providers, "Gemini API key", storage + " Shared with Gemini AI polish.", controls)
+        cards.pack_start(providers, False, False, 0)
         cards.pack_start(self.account_card("codex"), False, False, 0)
         page.pack_start(cards, False, False, 0)
 
@@ -881,7 +983,7 @@ class Window(Gtk.ApplicationWindow):
         page.pack_start(self.named_group("LIBRARY", data), False, False, 0)
         facts = group()
         row(facts, "Recordings are never saved", "Audio stays in memory while you dictate and is dropped afterwards.", None, "mic")
-        row(facts, "Sign-ins stay where they are", "Revoice stores the path to your Codex sign-in. AI polish keys stay in the desktop keyring.", None, "key")
+        row(facts, "Sign-ins stay where they are", "Revoice stores the path to your Codex sign-in. API keys use the keyring when available.", None, "key")
         page.pack_start(self.named_group("PRIVACY", facts), False, False, 0)
 
         page = self.settings_page(
@@ -1061,7 +1163,7 @@ class Window(Gtk.ApplicationWindow):
         enabled = Gtk.Switch(active=settings["polish_enabled"])
         self.polish_enabled_switch = enabled
         row(fields, "Polish after dictation",
-            "Off uses ChatGPT/Codex transcription only (no API key calls). On edits with your model and keeps the original if editing fails.",
+            "Send the transcript for a second editing step. Turn this off to keep verbatim wording.",
             enabled)
         model = Gtk.Entry(text=settings["polish_model"], width_chars=24)
         url = Gtk.Entry(text=settings["polish_url"], placeholder_text="https://example.com/v1", width_chars=24)
@@ -1136,7 +1238,8 @@ class Window(Gtk.ApplicationWindow):
                 return
             def display(saved):
                 if name == current:
-                    key_status.set_text("Saved in your keyring" if saved else "Enter a key for this provider.")
+                    storage = "Available this session" if polish.session_only() else "Saved in your keyring"
+                    key_status.set_text(storage if saved else "Enter a key for this provider.")
                     key.set_placeholder_text("Leave blank to reuse" if saved else "Enter API key")
                 return False
             def lookup():
@@ -1200,6 +1303,7 @@ class Window(Gtk.ApplicationWindow):
                 if success and action != "test":
                     key.set_text("")
                     check_key()
+                    self.refresh_status()
                 note.set_text(message)
                 return False
 
@@ -1227,7 +1331,7 @@ class Window(Gtk.ApplicationWindow):
             want = widget.get_active()
             if not want:
                 if self.save("polish_enabled", False):
-                    note.set_text("AI polish off. Using Codex transcription only.")
+                    note.set_text("AI polish off. Only transcription is enabled.")
                     self.sync_polish_controls()
                 return
             instructions = buffer.get_text(*buffer.get_bounds(), False).strip()
@@ -1284,7 +1388,7 @@ class Window(Gtk.ApplicationWindow):
         if not active:
             if self.save("polish_enabled", False):
                 self.sync_polish_controls()
-                self.feedback("AI polish off. Using Codex transcription only.")
+                self.feedback("AI polish off. Only transcription is enabled.")
             return
         values = self.store.settings.copy()
         values["polish_enabled"] = True
@@ -1420,8 +1524,13 @@ class Window(Gtk.ApplicationWindow):
     def refresh_status(self):
         provider = self.store.settings["provider"]
         ready = self.app.ready
-        self.side_provider.set_text("Codex")
-        self.side_status.set_text("Connected" if ready else "Connect account")
+        self.side_provider.set_text(PROVIDER_NAMES[provider])
+        if provider == "google":
+            self.side_status.set_text("Google account" if ready else "Sign in with Google")
+        elif provider == "gemini":
+            self.side_status.set_text("API key set" if ready else "Add API key")
+        else:
+            self.side_status.set_text("Connected" if ready else "Connect account")
         self.provider_button.set_tooltip_text(connection_label(provider, ready))
         self.provider_button.get_accessible().set_name(connection_label(provider, ready))
         if getattr(self, "side_dot", None) is not None:
@@ -1822,6 +1931,11 @@ class Window(Gtk.ApplicationWindow):
         active = self.store.settings["provider"]
         for provider, widgets in self.accounts.items():
             ready = self.app.ready
+            if active != provider:
+                try:
+                    ready = bool(codex_token(self.store.settings["codex_auth"]))
+                except ValueError:
+                    ready = False
             saved = self.store.settings["codex_auth"]
             found = next((path for path in candidate_logins() if path.is_file()), None)
             view = account_view(provider, ready, provider == active, saved, found)

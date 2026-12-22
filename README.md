@@ -29,6 +29,25 @@ Automatic paste requires a verified target window. When the target changes or Re
 - **Clean up** removes common English fillers such as “um” and “uh” and tidies spacing in the editor. Use **Undo** on Linux or **Ctrl+Z** on Windows to restore the original. Changes in the editor leave saved transcripts untouched.
 - On Linux, choose a microphone and spoken language above the recorder. Reopen text from **Recent** or search the **Library**. Use **Ctrl+Enter** in the editor to copy.
 
+## Dictate with Google without an API key
+
+1. Install the [Antigravity CLI](https://antigravity.google/docs/cli/) with ACP audio support.
+2. Open **Settings → Accounts → Connect Antigravity**. On Windows select **Agy → Connect Antigravity**.
+3. Complete Google sign-in in the browser if prompted. If the CLI needs an interactive terminal, run `agy login` and reconnect.
+4. Pick a dictation style and record. Leave **AI polish** off for keyless dictation.
+
+Revoice uses the existing CLI account and its default model. The model must accept audio. Revoice sends WAV audio through the local ACP connection after recording or at a long segment boundary. Each segment starts a separate Antigravity session. Antigravity may retain conversations independently of the Revoice Library. Account limits apply. Revoice stores a connection flag and never copies CLI tokens. Switch providers to stop using the connection.
+
+For a [Google Cloud OAuth](https://ai.google.dev/gemini-api/docs/oauth) connection instead, install the Google Cloud CLI, enable the Gemini API in your project, enter its project ID under **Google Cloud** and choose **Sign in with Google**. On Windows select **Google** first. This route uses a dedicated gcloud profile in Revoice’s data folder and the project’s quota and billing. The account email and project ID are saved in settings. Neither login supplies credentials for optional AI polish.
+
+## Gemini dictation with an API key
+
+1. Choose **Gemini · API key** in **Settings → Accounts** on Linux or the provider menu on Windows.
+2. Save a [Gemini API key](https://aistudio.google.com/apikey). Revoice shares it with Gemini AI polish. Linux uses the desktop keyring when available. Windows and Linux without secret-tool keep the key for this session only.
+3. Pick **Natural** to remove fillers and keep your final corrections, **Verbatim** to retain spoken wording, or **Professional** for more formal sentences and lists.
+
+Gemini sends recorded audio to Google in segments of up to four minutes. API charges may apply. Short recordings appear after you stop. Use Auto-detect for mixed languages. Dictionary rules and optional AI polish still apply after transcription. Turn off AI polish to avoid a second editing request.
+
 ## Optional AI polish
 
 1. Open **Settings → AI polish** on Linux or **AI polish** on Windows.
@@ -41,7 +60,7 @@ Polishing is off by default. Once enabled, Revoice sends the finished, dictionar
 
 Change the model ID, reasoning effort or editing prompt here. Leave the prompt blank to restore the built-in instructions. **Auto** omits the reasoning parameter. **None** requests no reasoning. Supported levels vary by model. For **Custom**, supply an HTTPS OpenAI-compatible base URL including the API version. Revoice appends `/chat/completions`.
 
-Polishing keys are separate from speech credentials and scoped to the endpoint. Linux uses the desktop keyring through `libsecret-tools`. Windows keeps the key in memory for the session, so enter it again after restarting. Leave the key blank to reuse an existing key.
+Keys are scoped to the endpoint. Gemini transcription and Gemini polish share a key. Linux uses the desktop keyring through `libsecret-tools`. Windows keeps the key in memory for the session, so enter it again after restarting. Leave the key blank to reuse an existing key.
 
 ## Speech transcription
 
@@ -58,7 +77,7 @@ The launcher uses the system Python with GTK bindings. On Debian 12 or Ubuntu 24
 ```sh
 sudo apt install build-essential pkg-config libwayland-dev libwayland-bin
 ./build.sh --package
-sudo apt install ./dist/revoice_0.2.1_$(dpkg --print-architecture).deb
+sudo apt install ./dist/revoice_0.3.0_$(dpkg --print-architecture).deb
 ```
 
 Installing the package also installs the runtime dependencies, including `python3-gi-cairo`. For a source checkout, install the runtime packages listed in [build.sh](build.sh) before running `./revoice`. Install `libsecret-tools` to save AI polish keys in the desktop keyring. Use `revoice --background` for a tray launch, or `revoice --quit` to quit a running instance.

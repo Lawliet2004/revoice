@@ -3,6 +3,7 @@
 import http.client
 import json
 import os
+import shutil
 import ssl
 import subprocess
 import threading
@@ -185,6 +186,14 @@ def validate(settings):
         raise ValueError("Choose a reasoning effort.")
 
 
+def session_only():
+    return os.name == "nt" or not shutil.which("secret-tool")
+
+
+def gemini_key(new_key=None):
+    return credential({"polish_provider": "gemini"}, new_key)
+
+
 def credential(settings, new_key=None):
     """Scope keys to the exact endpoint, including custom paths."""
     base = endpoint(settings)
@@ -219,6 +228,10 @@ def credential(settings, new_key=None):
             else:
                 _KEY_CACHE.pop(base, None)
         return value
+    except FileNotFoundError:
+        if new_key is not None:
+            _SESSION_KEYS[base] = new_key
+        return _SESSION_KEYS.get(base, "")
     except (OSError, subprocess.SubprocessError):
         raise ValueError("Check that libsecret-tools is installed and your keyring is unlocked.") from None
 
