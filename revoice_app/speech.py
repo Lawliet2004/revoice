@@ -304,9 +304,12 @@ class Recording:
                     lambda text: self.emit("partial", text), finalized)
             if provider == "codex":
                 result = codex_dictate(*args, refresh_token=self.refresh_credential)
-            elif provider in ("gemini", "google", "agy"):
+            elif provider in ("gemini", "agy", "gemini_web"):
                 def dictate(pcm, key, language):
                     mode = self.settings.get("gemini_mode", "natural")
+                    if provider == "gemini_web":
+                        from .gemini_web import dictate as web_dictate
+                        return web_dictate(pcm, language, mode, self.cancelled)
                     if provider == "agy":
                         return agy_dictate(pcm, language, mode, self.cancelled)
                     return gemini_dictate(pcm, key, language, mode)
@@ -844,7 +847,6 @@ def agy_dictate(pcm, language, mode, cancelled):
 
 def gemini_dictate(pcm, key, language, mode):
     from .polish import _post_json
-    from .google_auth import GoogleLogin
     import http.client
 
     if len(pcm) < RATE // 3 or level(pcm) < SILENCE_PEAK_THRESHOLD:
@@ -854,23 +856,14 @@ def gemini_dictate(pcm, key, language, mode):
         "mimeType": "audio/wav", "data": base64.b64encode(wav_data(pcm)).decode("ascii"),
     }}]
     payload = {"contents": [{"parts": parts}], "generationConfig": {"temperature": 0}}
-    oauth = isinstance(key, GoogleLogin)
-    try:
-        auth = key.headers() if oauth else {"x-goog-api-key": key}
-    except ValueError as error:
-        raise SpeechError(str(error)) from None
     try:
         status, raw = _post_json(
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent",
-            json.dumps(payload).encode(), {"Content-Type": "application/json", **auth},
+            json.dumps(payload).encode(), {"Content-Type": "application/json", "x-goog-api-key": key},
             timeout=90,
         )
     except http.client.HTTPException:
         raise SpeechError("Gemini disconnected. Try again.") from None
-    if oauth and status == 401:
-        raise SpeechError("Google sign-in expired. Sign in again.")
-    if oauth and status in (400, 403):
-        raise SpeechError("Check your Google project ID, Gemini API access and Service Usage Consumer permission.")
     if status in (400, 401, 403):
         raise SpeechError("Gemini rejected the request. Check your API key and model access.")
     if status == 429:

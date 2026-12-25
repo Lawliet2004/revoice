@@ -5,17 +5,22 @@ import threading
 import unittest
 from unittest.mock import patch, Mock
 
-from revoice_app import agy, google_auth, speech
+from revoice_app import agy, speech
 
 
 class KeylessTests(unittest.TestCase):
     @patch("revoice_app.agy.executable", return_value="/test/agy")
     @patch("revoice_app.agy.subprocess.run")
-    def test_existing_and_new_login(self, run, executable):
+    @patch("revoice_app.agy.time.sleep")
+    @patch("revoice_app.agy.terminal_command", return_value=["terminal", "agy", "login"])
+    @patch("revoice_app.agy.subprocess.Popen")
+    def test_existing_and_new_login(self, popen, terminal, sleep, run, executable):
         for existing in (True, False):
             run.reset_mock()
+            popen.reset_mock()
             run.side_effect = [Mock(returncode=int(not existing)), Mock(returncode=0)]
             self.assertEqual(agy.login(), {"provider": "agy", "agy_connected": True})
+            self.assertEqual(popen.called, not existing)
             self.assertEqual(run.call_count, 1 if existing else 2)
             self.assertEqual(run.call_args_list[0].args[0][-1], "--status")
 
@@ -50,21 +55,25 @@ class KeylessTests(unittest.TestCase):
         with self.assertRaises(speech.SpeechError):
             self.exchange([("tool_call", "")])
 
-    @patch("revoice_app.google_auth.run", side_effect=["", "alice@example.org", "initial", "first", "second"])
-    @patch("revoice_app.polish._post_json")
-    def test_google_oauth(self, post, run):
-        settings = google_auth.login("voice-project")
-        self.assertNotIn("initial", str(settings))
-        identity = google_auth.selected(settings)
-        post.return_value = 200, json.dumps({"candidates": [
-            {"finishReason": "STOP", "content": {"parts": [{"text": "Hello"}]}}]})
-        for token in ("first", "second"):
-            self.assertEqual(speech.gemini_dictate(b"\x00\x20"*16000, identity, "", "natural"), "Hello")
-            headers = post.call_args.args[2]
-            self.assertEqual(headers["Authorization"], "Bearer " + token)
-            self.assertEqual(headers["x-goog-user-project"], "voice-project")
-            self.assertNotIn("x-goog-api-key", headers)
+    def test_credit_warning_never_becomes_transcript(self):
+        with self.assertRaisesRegex(speech.SpeechError, "usage limit"):
+            self.exchange([("agent_message_chunk", "⚠ Your AI credits balance is too low to continue.")])
 
-    def test_bad_project(self):
-        with self.assertRaises(ValueError):
-            google_auth.login("not a project")
+    @patch("revoice_app.agy.executable", return_value="/test/agy")
+    @patch("revoice_app.agy.subprocess.run")
+    def test_usage_display(self, run, executable):
+        run.return_value = Mock(stdout="Gemini Models\tWeekly Limit Remaining\t0%\t2026-12-24T20:34:22Z", stderr="")
+        self.assertIn("weekly limit reached", agy.quota_note())
+        run.return_value = Mock(stdout="unavailable", stderr="")
+        self.assertEqual(agy.quota_note(), "")
+
+    @patch("revoice_app.agy.time.sleep")
+    @patch("revoice_app.agy.signed_in", return_value=False)
+    @patch("revoice_app.agy.executable", return_value="/test/agy")
+    @patch("revoice_app.agy.terminal_command", return_value=["terminal", "agy", "login"])
+    @patch("revoice_app.agy.subprocess.Popen")
+    def test_terminal_success_requires_cli_session(self, popen, terminal, executable, status, sleep):
+        popen.return_value.poll.return_value = 0
+        with self.assertRaisesRegex(ValueError, "didn’t finish"):
+            agy.login(manual=True)
+        self.assertEqual(popen.call_args.args[0][-1], "--no-browser")

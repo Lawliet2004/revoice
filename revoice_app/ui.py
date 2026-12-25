@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from gi.repository import Gdk, GLib, Gtk, Pango
 
-from . import agy, google_auth, polish
+from . import agy, polish
 from .appearance import (
     ACCENTS, ACCENT_LABELS, ACCOUNTS, APPEARANCE_PRESETS, DARK_TONES_ORDERED, LIGHT_TONES,
     PAPER as THEMES, TONE_LABELS, account_view, accent_rgb, border_style, icon_rgb, is_dark,
@@ -164,6 +164,7 @@ class Dropdown(Gtk.MenuButton):
         self._scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         self._scroller.set_propagate_natural_height(True)
         self._scroller.set_max_content_height(260)
+        self._scroller.set_size_request(200, -1)
         self._list = box(spacing=2, name="dropdown-list")
         self._scroller.add(self._list)
         self._popover.add(self._scroller)
@@ -190,7 +191,7 @@ class Dropdown(Gtk.MenuButton):
             item.connect("clicked", self._picked, identifier)
             self._list.pack_start(item, False, False, 0)
             self._items[identifier] = (item, check, name)
-        self._list.show_all()
+        self._scroller.show_all()
         target = self._active_id if active_id is None else active_id
         if not self.set_active_id(target, notify=False) and self._choices:
             self.set_active_id(self._choices[0][0], notify=False)
@@ -811,46 +812,75 @@ class Window(Gtk.ApplicationWindow):
         self.accounts = {}
         cards = box(spacing=12)
         providers = group()
-        self.provider_combo = self.combo([("codex", "Codex"), ("agy", "Antigravity CLI"), ("google", "Gemini · Cloud"), ("gemini", "Gemini · API key")], "provider", self.refresh_status)
-        row(providers, "Transcription", "Codex sends audio to OpenAI. Gemini sends audio to Google and may incur API charges.",
-            self.provider_combo, "mic")
-        project = Gtk.Entry(placeholder_text="Cloud project ID", width_chars=17)
-        project.get_accessible().set_name("Google Cloud project ID")
-        project.set_text(self.store.settings["google_project"])
-        google_controls = box(False, 6)
+        self.agy_check = 0
+        self.agy_usage = ""
 
-        def google_detail():
-            account = self.store.settings["google_account"]
-            return account or "Enable the Gemini API in your Cloud project. No API key required."
+        def provider_changed():
+            self.refresh_status()
+            self.check_agy_account()
 
-        def connect_google(_, use_agy=False):
-            project_id = project.get_text().strip()
-            agy_button.set_sensitive(False)
-            google_controls.set_sensitive(False)
+        self.provider_combo = self.combo(
+            [("codex", "Codex"), ("gemini_web", "Gemini Web"),
+             ("agy", "Antigravity CLI"), ("gemini", "Gemini API")],
+            "provider", provider_changed)
+        self.provider_hint = row(providers, "Voice typing", "Choose a provider.", self.provider_combo, "mic")
+        cards.pack_start(providers, False, False, 0)
+        self.provider_panels = Gtk.Stack(homogeneous=False)
+        cards.pack_start(self.provider_panels, False, False, 0)
+        web_panel = group()
+
+        def open_web(widget):
+            from .gemini_web import open_login
+            try:
+                process = open_login()
+            except (OSError, ValueError) as error:
+                self.feedback(str(error), error=True)
+                return
+            widget.set_sensitive(False)
+            self.web_note.set_text("Sign in to Gemini in the new Chrome window. Close that window when you’re done.")
+
+            def finished():
+                if process.poll() is None:
+                    return True
+                widget.set_sensitive(True)
+                self.refresh_status()
+                return False
+
+            GLib.timeout_add(750, finished)
+
+        self.web_note = row(web_panel, "Gemini Web · Experimental",
+                            "Use a separate Chrome profile.", button("Open Gemini", open_web, "action"))
+        self.provider_panels.add_named(web_panel, "gemini_web")
+        agy_panel = group()
+
+        def connect_agy(_, manual=False):
+            self.agy_check += 1
+            login_controls.set_sensitive(False)
             self.provider_combo.set_sensitive(False)
-            self.feedback("Finish signing in with Google in your browser.")
+            self.agy_note.set_text("Follow the prompts in the terminal and browser. Keep the terminal open until sign-in finishes.")
 
             def finish(values, error):
-                agy_button.set_sensitive(True)
-                google_controls.set_sensitive(True)
+                login_controls.set_sensitive(True)
                 self.provider_combo.set_sensitive(True)
                 if error:
-                    self.feedback(error, error=True)
+                    self.save("agy_connected", False)
+                    self.refresh_status()
+                    self.agy_note.set_text(error)
                     return False
                 try:
                     self.store.update(values)
                 except OSError:
-                    self.feedback("Couldn’t save the Google account selection.", error=True)
+                    self.feedback("Couldn’t save the Antigravity connection.", error=True)
                     return False
-                self.provider_combo.set_active_id(values["provider"])
-                google_note.set_text(google_detail())
+                self.provider_combo.set_active_id("agy")
                 self.refresh_status()
-                self.feedback("Antigravity connected." if use_agy else "Google sign-in complete. Gemini is selected.")
+                self.check_agy_account()
+                self.feedback("Antigravity signed in.")
                 return False
 
             def authorize():
                 try:
-                    values = agy.login() if use_agy else google_auth.login(project_id)
+                    values = agy.login(manual=manual)
                 except ValueError as error:
                     GLib.idle_add(finish, None, str(error))
                 else:
@@ -858,12 +888,15 @@ class Window(Gtk.ApplicationWindow):
 
             threading.Thread(target=authorize, daemon=True).start()
 
-        agy_button = button("Connect Antigravity", lambda btn: connect_google(btn, True))
-        row(providers, "Antigravity CLI", "Use your agy login without an API key or Cloud project. Audio goes to Antigravity and may appear in CLI history.", agy_button)
-        google_controls.pack_start(project, True, True, 0)
-        google_controls.pack_start(button("Sign in with Google", connect_google), False, False, 0)
-        project.connect("activate", connect_google)
-        google_note = row(providers, "Google Cloud", google_detail(), google_controls)
+        login_controls = box(False, 6)
+        login_controls.pack_start(button("Use a code", lambda btn: connect_agy(btn, True)), False, False, 0)
+        login_controls.pack_start(button("Connect Antigravity", connect_agy, "action"), False, False, 0)
+        self.agy_actions = Gtk.Stack(homogeneous=False)
+        self.agy_actions.add_named(login_controls, "login")
+        self.agy_actions.add_named(button("Refresh usage", lambda _: self.check_agy_account()), "usage")
+        self.agy_note = row(agy_panel, "Antigravity CLI", "Connect your CLI account.", self.agy_actions)
+        self.provider_panels.add_named(agy_panel, "agy")
+        gemini_panel = group()
         key = Gtk.Entry(visibility=False, placeholder_text="Gemini API key")
         key.set_input_purpose(Gtk.InputPurpose.PASSWORD)
         key.get_accessible().set_name("Gemini API key")
@@ -904,9 +937,9 @@ class Window(Gtk.ApplicationWindow):
         controls.pack_start(button("Remove", lambda btn: save_key(btn, True)), False, False, 0)
         key.connect("activate", save_key)
         storage = "This session only." if polish.session_only() else "Saved in your keyring."
-        row(providers, "Gemini API key", storage + " Shared with Gemini AI polish.", controls)
-        cards.pack_start(providers, False, False, 0)
-        cards.pack_start(self.account_card("codex"), False, False, 0)
+        row(gemini_panel, "Gemini API key", storage + " Shared with Gemini AI polish.", controls)
+        self.provider_panels.add_named(gemini_panel, "gemini")
+        self.provider_panels.add_named(self.account_card("codex"), "codex")
         page.pack_start(cards, False, False, 0)
 
         self.make_polish_settings()
@@ -1424,7 +1457,38 @@ class Window(Gtk.ApplicationWindow):
         self.settings_pages.add_named(scroller, key)
         return page
 
+    def check_agy_account(self):
+        self.agy_check += 1
+        check = self.agy_check
+        if self.store.settings["provider"] != "agy":
+            return
+
+        self.agy_note.set_text("Checking Antigravity sign-in…")
+
+        def display(connected, note):
+            if check != self.agy_check or self.store.settings["provider"] != "agy":
+                return False
+            if connected != self.store.settings["agy_connected"]:
+                self.save("agy_connected", connected)
+            self.agy_usage = note
+            self.refresh_status()
+            return False
+
+        def check_status():
+            try:
+                connected = agy.signed_in()
+            except ValueError as error:
+                GLib.idle_add(display, False, str(error))
+                return
+            GLib.idle_add(display, connected, "Signed in. Checking usage…" if connected else "")
+            if connected:
+                GLib.idle_add(display, True, agy.quota_note())
+
+        threading.Thread(target=check_status, daemon=True).start()
+
     def navigate_settings(self, page):
+        if page == "speech":
+            self.check_agy_account()
         if page == "polish":
             self.check_polish_key()
         self.settings_pages.set_visible_child_name(page)
@@ -1525,8 +1589,23 @@ class Window(Gtk.ApplicationWindow):
         provider = self.store.settings["provider"]
         ready = self.app.ready
         self.side_provider.set_text(PROVIDER_NAMES[provider])
-        if provider == "google":
-            self.side_status.set_text("Google account" if ready else "Sign in with Google")
+        self.provider_panels.set_visible_child_name(provider)
+        self.provider_hint.set_text({
+            "codex": "Use your ChatGPT account through Codex.",
+            "gemini_web": "Upload audio to Google in a temporary chat. Google may retain it for safety.",
+            "agy": "Use your Antigravity account. Audio may appear in CLI history.",
+            "gemini": "Send audio to Google with an API key. Usage charges may apply.",
+        }[provider])
+        if provider == "agy":
+            self.side_status.set_text("Connected" if ready else "Connect account")
+            self.agy_actions.set_visible_child_name("usage" if self.store.settings["agy_connected"] else "login")
+            self.agy_note.set_text(self.agy_usage or (
+                "Signed in. Revoice uses your current CLI account." if ready else
+                "Connect your existing login or sign in. If browser sign-in fails, choose Use a code."))
+        elif provider == "gemini_web":
+            self.side_status.set_text("Browser profile" if ready else "Set up Chrome")
+            self.web_note.set_text("Close the setup window before recording. Open Gemini to check your sign-in."
+                                   if ready else "Sign in once in a separate Chrome profile. No API key required.")
         elif provider == "gemini":
             self.side_status.set_text("API key set" if ready else "Add API key")
         else:

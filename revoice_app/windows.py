@@ -9,7 +9,7 @@ import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
-from . import agy, google_auth, polish
+from . import agy, polish
 from .config import MODES, Store, codex_token, connection_label
 from .speech import SpeechError, clean_transcript
 from .windows_audio import WindowsRecording
@@ -72,8 +72,8 @@ class Dashboard:
 
         connection = ttk.Frame(main)
         connection.pack(fill="x", pady=16)
-        self.provider = ttk.Combobox(connection, values=["Codex", "Agy", "Google", "Gemini"], state="readonly", width=10)
-        self.provider.set(self.store.settings["provider"].title())
+        self.provider = ttk.Combobox(connection, values=["Codex", "Agy", "Gemini", "Gemini Web"], state="readonly", width=13)
+        self.provider.set(self.store.settings["provider"].replace("_", " ").title())
         self.provider.pack(side="left", padx=(0, 8))
         self.provider.bind("<<ComboboxSelected>>", self.change_provider)
         self.codex_controls = ttk.Frame(connection)
@@ -131,30 +131,22 @@ class Dashboard:
             self.display(self.store.history[0]["text"])
 
     def change_provider(self, _event):
-        if not self.save_setting("provider", self.provider.get().lower()):
-            self.provider.set(self.store.settings["provider"].title())
+        if not self.save_setting("provider", self.provider.get().lower().replace(" ", "_")):
+            self.provider.set(self.store.settings["provider"].replace("_", " ").title())
         self.update_connection()
 
-    def google_login(self):
+    def agy_login(self):
         self.in_dialog = True
-        project = "" if self.store.settings["provider"] == "agy" else simpledialog.askstring("Sign in with Google",
-            "Enter a Cloud project ID with the Gemini API enabled.\nGoogle receives your audio. API charges may apply.",
-            initialvalue=self.store.settings["google_project"], parent=self.root)
-        if project is None:
-            self.in_dialog = False
-            return
         self.provider.configure(state="disabled")
         self.auth_button.configure(state="disabled")
-        self.status.set("Finish Google sign-in in your browser.")
-
-        use_agy = self.store.settings["provider"] == "agy"
+        self.status.set("Complete sign-in in the terminal and browser.")
 
         def authorize():
             try:
-                values = agy.login() if use_agy else google_auth.login(project.strip())
-                self.events.put(("google", values, ""))
+                values = agy.login()
+                self.events.put(("agy_login", values, ""))
             except ValueError as error:
-                self.events.put(("google", None, str(error)))
+                self.events.put(("agy_login", None, str(error)))
 
         threading.Thread(target=authorize, daemon=True).start()
 
@@ -171,18 +163,26 @@ class Dashboard:
         finally:
             self.in_dialog = False
 
+    def open_gemini_web(self):
+        from .gemini_web import open_login
+        try:
+            open_login()
+            self.status.set("Sign in to Gemini and close the setup window before recording.")
+        except (OSError, ValueError) as error:
+            self.status.set(str(error))
+
     def update_connection(self):
         self.codex_controls.pack_forget()
         self.gemini_controls.pack_forget()
+        if self.store.settings["provider"] == "gemini_web":
+            self.gemini_controls.pack(side="left")
+            self.auth_button.configure(text="Open Gemini", command=self.open_gemini_web)
+            self.connection_label.configure(text="Gemini Web")
+            return
         if self.store.settings["provider"] == "agy":
             self.gemini_controls.pack(side="left")
-            self.auth_button.configure(text="Connect Antigravity", command=self.google_login)
+            self.auth_button.configure(text="Connect Antigravity", command=self.agy_login)
             self.connection_label.configure(text="Antigravity CLI" if self.store.settings["agy_connected"] else "Connect agy")
-            return
-        if self.store.settings["provider"] == "google":
-            self.gemini_controls.pack(side="left")
-            self.auth_button.configure(text="Sign in with Google", command=self.google_login)
-            self.connection_label.configure(text="Gemini via Google" if self.store.settings["google_account"] else "Sign in to Gemini")
             return
         if self.store.settings["provider"] == "gemini":
             self.auth_button.configure(text="Gemini API key…", command=self.set_gemini_key)
@@ -385,12 +385,13 @@ class Dashboard:
             return
         if self.state == "idle":
             try:
-                if self.store.settings["provider"] == "agy":
+                if self.store.settings["provider"] == "gemini_web":
+                    from .gemini_web import ready
+                    key = ready()
+                elif self.store.settings["provider"] == "agy":
                     if not self.store.settings["agy_connected"]:
                         raise ValueError("Connect Antigravity first.")
                     key = agy.executable()
-                elif self.store.settings["provider"] == "google":
-                    key = google_auth.selected(self.store.settings)
                 elif self.store.settings["provider"] == "gemini":
                     key = polish.gemini_key()
                     if not key:
@@ -446,7 +447,7 @@ class Dashboard:
                 self.toggle()
             elif kind == "shortcut":
                 self.shortcut.set(values[0])
-            elif kind == "google":
+            elif kind == "agy_login":
                 self.in_dialog = False
                 self.provider.configure(state="readonly")
                 self.auth_button.configure(state="normal")
@@ -456,7 +457,7 @@ class Dashboard:
                         self.store.update(settings)
                     except OSError:
                         error = "Couldn’t save the Google account selection."
-                self.status.set(error or "Google sign-in complete.")
+                self.status.set(error or "Antigravity connected.")
                 self.update_connection()
             elif kind == "speech":
                 self.finish(*values)

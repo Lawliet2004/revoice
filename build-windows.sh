@@ -26,7 +26,7 @@ mv "$stage/python" "$app/runtime"
 find "$app/runtime" -type f -name '*.pdb' -delete
 uv pip install --only-binary :all: --python-platform x86_64-pc-windows-msvc \
     --python-version "$runtime_version" --target "$app/runtime/Lib/site-packages" -r windows/requirements.txt
-install -m 644 revoice_app/__init__.py revoice_app/appearance.py revoice_app/config.py revoice_app/agy.py revoice_app/google_auth.py revoice_app/polish.py revoice_app/speech.py revoice_app/websocket_compat.py \
+install -m 644 revoice_app/__init__.py revoice_app/appearance.py revoice_app/config.py revoice_app/agy.py revoice_app/gemini_web.py revoice_app/polish.py revoice_app/speech.py revoice_app/websocket_compat.py \
     revoice_app/windows.py revoice_app/windows_audio.py revoice_app/windows_desktop.py "$app/revoice_app/"
 install -m 644 windows/Revoice.cmd windows/start_revoice.pyw "$app/"
 install -m 644 windows/README.md "$app/README.md"

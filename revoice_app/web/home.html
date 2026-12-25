@@ -294,7 +294,7 @@ $('#modes').addEventListener('click', event => {
 });
 
 window.renderState = state => {
-  $('#modes').hidden = !['Gemini', 'Antigravity'].includes(state.provider);
+  $('#modes').hidden = !['Gemini', 'Gemini Web', 'Antigravity'].includes(state.provider);
   for (const button of $('#modes').children) {
     button.disabled = state.state !== 'idle';
     button.setAttribute('aria-pressed', String(button.dataset.mode === state.mode));

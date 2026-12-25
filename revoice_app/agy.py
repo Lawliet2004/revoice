@@ -1,5 +1,6 @@
 """Antigravity CLI sign-in and one isolated ACP audio prompt per segment."""
 
+from datetime import datetime
 import json
 import os
 import queue
@@ -22,17 +23,63 @@ def executable():
     return path
 
 
-def login():
-    cli = executable()
+def signed_in():
     try:
-        for args, limit in [(["login", "--status"], 15), (["login"], 300)]:
-            result = subprocess.run([cli, *args], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, timeout=limit, creationflags=_FLAGS)
-            if result.returncode == 0:
-                return {"provider": "agy", "agy_connected": True}
+        return subprocess.run([executable(), "login", "--status"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=10, creationflags=_FLAGS).returncode == 0
     except (OSError, subprocess.SubprocessError):
+        raise ValueError("Couldn’t check Antigravity. Try agy login --status in a terminal.") from None
+
+
+def quota_note():
+    """Use the CLI's human-readable table only for display, never to block requests."""
+    try:
+        result = subprocess.run([executable(), "usage"], capture_output=True, text=True,
+                                stdin=subprocess.DEVNULL, timeout=30, creationflags=_FLAGS)
+        for line in (result.stdout + "\n" + result.stderr).splitlines():
+            fields = line.split("\t")
+            if len(fields) < 4 or fields[0] != "Gemini Models" or fields[2] != "0%":
+                continue
+            reset = datetime.fromisoformat(fields[3].replace("Z", "+00:00")).astimezone()
+            period = fields[1].removesuffix(" Remaining").lower()
+            return f"Gemini {period} reached. Resets {reset:%b %d at %H:%M %Z}. Choose Codex to dictate now."
+    except (OSError, ValueError, subprocess.SubprocessError):
         pass
-    raise ValueError("Couldn’t connect Antigravity. Run agy login in a terminal and reconnect.")
+    return ""
+
+
+def terminal_command(cli):
+    if os.name == "nt":
+        return [cli, "login"]
+    for name, args in (("konsole", ["--separate", "-e"]), ("gnome-terminal", ["--wait", "--"]),
+                       ("xfce4-terminal", ["--disable-server", "-x"]), ("kitty", ["--"]),
+                       ("x-terminal-emulator", ["-e"]), ("xterm", ["-e"])):
+        terminal = shutil.which(name)
+        if terminal:
+            return [terminal, *args, cli, "login"]
+    raise ValueError("Run agy login in a terminal, then reconnect.")
+
+
+def login(manual=False):
+    if not signed_in():
+        command = terminal_command(executable())
+        if manual:
+            command.append("--no-browser")
+        try:
+            process = subprocess.Popen(command, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+        except OSError:
+            raise ValueError("Couldn’t open a terminal. Run agy login, then reconnect.") from None
+        deadline = time.monotonic() + 300
+        while time.monotonic() < deadline:
+            time.sleep(1)
+            if signed_in():
+                break
+            if process.poll() is not None:
+                raise ValueError("Sign-in didn’t finish. Run agy login in a terminal and complete every prompt.")
+        else:
+            raise ValueError("Sign-in timed out. Finish in the terminal, then reconnect.")
+    return {"provider": "agy", "agy_connected": True}
 
 
 def transcribe(prompt, audio, cancelled):
@@ -115,4 +162,9 @@ def exchange(stream, messages, cwd, prompt, audio, cancelled):
     ]})
     if result.get("stopReason") != "end_turn":
         raise SpeechError("Antigravity returned an incomplete transcript.")
-    return "".join(chunks).strip()
+    text = "".join(chunks).strip()
+    if text.startswith("⚠") or text.lower().startswith("your ai credits balance is too low"):
+        if any(word in text.lower() for word in ("credits", "quota", "limit")):
+            raise SpeechError("Antigravity usage limit reached. Check Accounts or switch to Codex.")
+        raise SpeechError("Antigravity returned a warning instead of a transcript. Check the CLI.")
+    return text

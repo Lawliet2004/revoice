@@ -29,16 +29,23 @@ Automatic paste requires a verified target window. When the target changes or Re
 - **Clean up** removes common English fillers such as “um” and “uh” and tidies spacing in the editor. Use **Undo** on Linux or **Ctrl+Z** on Windows to restore the original. Changes in the editor leave saved transcripts untouched.
 - On Linux, choose a microphone and spoken language above the recorder. Reopen text from **Recent** or search the **Library**. Use **Ctrl+Enter** in the editor to copy.
 
+## Gemini Web (experimental)
+
+1. Install Google Chrome and Playwright for the Python interpreter running Revoice. On Linux you can install Playwright separately with `uv venv --python /usr/bin/python3 ~/.local/share/revoice/web-runtime` and `uv pip install --python ~/.local/share/revoice/web-runtime/bin/python playwright==1.66.1`.
+2. Select **Settings → Accounts → Voice typing → Gemini Web**.
+3. Click **Open Gemini** and sign in to Google. Use the English Gemini interface.
+4. Close that Chrome window and record normally. Leave AI polish off to avoid an additional provider request.
+
+Revoice uses a dedicated Chrome profile under its data directory. Each audio segment is uploaded as a WAV to a new temporary chat. Google may retain temporary chats for safety. This integration relies on the website layout and requires temporary chats and file uploads. Site changes, login challenges or usage limits can interrupt transcription. Cancelling cannot retract an upload already sent. No extension or API key is required.
+
 ## Dictate with Google without an API key
 
 1. Install the [Antigravity CLI](https://antigravity.google/docs/cli/) with ACP audio support.
-2. Open **Settings → Accounts → Connect Antigravity**. On Windows select **Agy → Connect Antigravity**.
-3. Complete Google sign-in in the browser if prompted. If the CLI needs an interactive terminal, run `agy login` and reconnect.
+2. Open **Settings → Accounts → Antigravity CLI → Connect Antigravity**. On Windows select **Agy → Connect Antigravity**.
+3. Follow the prompts in the terminal and browser. Revoice checks `agy login --status` before showing a connected account.
 4. Pick a dictation style and record. Leave **AI polish** off for keyless dictation.
 
 Revoice uses the existing CLI account and its default model. The model must accept audio. Revoice sends WAV audio through the local ACP connection after recording or at a long segment boundary. Each segment starts a separate Antigravity session. Antigravity may retain conversations independently of the Revoice Library. Account limits apply. Revoice stores a connection flag and never copies CLI tokens. Switch providers to stop using the connection.
-
-For a [Google Cloud OAuth](https://ai.google.dev/gemini-api/docs/oauth) connection instead, install the Google Cloud CLI, enable the Gemini API in your project, enter its project ID under **Google Cloud** and choose **Sign in with Google**. On Windows select **Google** first. This route uses a dedicated gcloud profile in Revoice’s data folder and the project’s quota and billing. The account email and project ID are saved in settings. Neither login supplies credentials for optional AI polish.
 
 ## Gemini dictation with an API key
 
@@ -77,7 +84,7 @@ The launcher uses the system Python with GTK bindings. On Debian 12 or Ubuntu 24
 ```sh
 sudo apt install build-essential pkg-config libwayland-dev libwayland-bin
 ./build.sh --package
-sudo apt install ./dist/revoice_0.3.0_$(dpkg --print-architecture).deb
+sudo apt install ./dist/revoice_0.4.1_$(dpkg --print-architecture).deb
 ```
 
 Installing the package also installs the runtime dependencies, including `python3-gi-cairo`. For a source checkout, install the runtime packages listed in [build.sh](build.sh) before running `./revoice`. Install `libsecret-tools` to save AI polish keys in the desktop keyring. Use `revoice --background` for a tray launch, or `revoice --quit` to quit a running instance.

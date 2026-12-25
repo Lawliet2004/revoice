@@ -96,7 +96,9 @@ class EditorTests(unittest.TestCase):
         self.wait(lambda: result)
         return result[0]
 
-    def test_antigravity_login_selects_provider(self):
+    @patch("revoice_app.ui.agy.signed_in", return_value=False)
+    @patch("revoice_app.ui.agy.quota_note", return_value="")
+    def test_antigravity_login_selects_provider(self, quota, status):
         from gi.repository import Gtk
 
         def widgets(node):
@@ -105,13 +107,30 @@ class EditorTests(unittest.TestCase):
                 for child in node.get_children():
                     yield from widgets(child)
 
+        self.assertEqual(self.win.provider_panels.get_visible_child_name(), "codex")
+        self.win.provider_combo.set_active_id("agy", notify=True)
+        self.assertEqual(self.win.provider_panels.get_visible_child_name(), "agy")
         connect = next(widget.get_parent().get_parent() for widget in widgets(self.win)
                        if isinstance(widget, Gtk.Label) and widget.get_text() == "Connect Antigravity")
         with patch("revoice_app.ui.agy.login", return_value={"provider": "agy", "agy_connected": True}):
             connect.clicked()
-            self.wait(lambda: self.app.store.settings["provider"] == "agy")
+            self.wait(lambda: self.app.store.settings["agy_connected"])
         self.assertEqual(self.win.provider_combo.get_active_id(), "agy")
         self.assertEqual(self.js("$('#modes').hidden"), "false")
+
+    def test_web_provider(self):
+        self.win.show()
+        self.win.open_settings("speech")
+        menu = self.win.provider_combo
+        self.wait(lambda: menu.get_mapped())
+        menu.clicked()
+        self.wait(lambda: all(item.get_mapped() and item.get_allocated_width() >= 190
+                              for item, _, _ in menu._items.values()))
+        menu._items["gemini_web"][0].clicked()
+        self.assertEqual(self.app.store.settings["provider"], "gemini_web")
+        self.assertEqual(self.win.provider_panels.get_visible_child_name(), "gemini_web")
+        self.assertEqual(self.js("$('#modes').hidden"), "false")
+        self.assertEqual(self.js("$('#polish-label').textContent"), "Gemini Web only")
 
     def test_gemini_style_controls(self):
         self.win.provider_combo.set_active_id("gemini", notify=True)
